@@ -9,6 +9,7 @@
 //! - Bounded `sync_channel` & `pending` map (4,096 max) prevent file-flood RAM exhaustion.
 //! - Reads live shared `Arc<RwLock<Config>>` so TUI allowlist/settings apply immediately.
 
+use crate::ai_shield;
 use crate::config::{Config, PowerProfile};
 use crate::engine::{DetectionLayer, ScanEngine, Severity, ThreatFinding};
 use crate::persistence::{self, SHELL_PROFILES};
@@ -118,6 +119,20 @@ pub fn start_guard(
                 }
             }
 
+            // Watch AI coding client MCP configs & global skills in real time
+            let mut ai_dirs = Vec::new();
+            for ai_dir in ai_shield::ai_watch_dirs() {
+                let mode = if ai_dir.ends_with("skills") || ai_dir.ends_with("rules") {
+                    RecursiveMode::Recursive
+                } else {
+                    RecursiveMode::NonRecursive
+                };
+                if watcher.watch(&ai_dir, mode).is_ok() {
+                    ai_dirs.push(ai_dir.clone());
+                    active_paths.push(ai_dir);
+                }
+            }
+
             let _ = tx.send(WatchEvent::Started(active_paths));
 
             // Map path -> (first_seen, last_seen) to prevent debounce-starvation evasion
@@ -133,6 +148,7 @@ pub fn start_guard(
                                     &p,
                                     &initial_cfg.watch_paths,
                                     &persistence_dirs,
+                                    &ai_dirs,
                                 ) {
                                     if let Some(entry) = pending.get_mut(&p) {
                                         entry.1 = now;
@@ -208,6 +224,48 @@ pub fn start_guard(
                         continue;
                     }
 
+                    if ai_shield::is_ai_shield_target(&path) {
+                        let flagged_ai: Vec<_> = ai_shield::inspect_single_ai_file(&path)
+                            .into_iter()
+                            .filter(|item| item.severity.is_some())
+                            .collect();
+                        if !flagged_ai.is_empty() {
+                            let sha = platform::read_regular_file_bounded(&path, 1024 * 1024)
+                                .ok()
+                                .flatten()
+                                .map_or_else(String::new, |s| {
+                                    hex::encode(Sha256::digest(&s.bytes))
+                                });
+                            if !sha.is_empty() && live_cfg.is_hash_trusted(&sha) {
+                                continue;
+                            }
+                            for item in flagged_ai {
+                                if let Some(sev) = item.severity {
+                                    let _ = tx.send(WatchEvent::Threat(ThreatFinding {
+                                        path: path.clone(),
+                                        sha256: sha.clone(),
+                                        severity: sev,
+                                        layer: DetectionLayer::Persistence,
+                                        rule_name: format!(
+                                            "AIShield.{}.{}",
+                                            item.client, item.name
+                                        ),
+                                        description: item.findings.join("; "),
+                                        description_ru: None,
+                                        score: match sev {
+                                            Severity::Critical => 95,
+                                            Severity::High => 85,
+                                            Severity::Medium => 70,
+                                            Severity::Low => 55,
+                                        },
+                                        detected_at: Utc::now(),
+                                    }));
+                                }
+                            }
+                            continue;
+                        }
+                    }
+
                     if let Some(finding) = engine.scan_single_file(&path, &live_cfg) {
                         let _ = tx.send(WatchEvent::Threat(finding));
                     } else if path.is_file() {
@@ -241,12 +299,20 @@ fn is_shell_profile_name(path: &Path) -> bool {
     SHELL_PROFILES.contains(&name)
 }
 
-fn is_relevant_event(path: &Path, watch_paths: &[PathBuf], persistence_dirs: &[PathBuf]) -> bool {
+fn is_relevant_event(
+    path: &Path,
+    watch_paths: &[PathBuf],
+    persistence_dirs: &[PathBuf],
+    ai_dirs: &[PathBuf],
+) -> bool {
     if !is_watch_candidate(path) {
         return false;
     }
     if is_shell_profile_name(path) {
         return true;
+    }
+    if ai_dirs.iter().any(|d| path.starts_with(d)) {
+        return ai_shield::is_ai_shield_target(path);
     }
     if persistence_dirs.iter().any(|d| path.starts_with(d)) {
         return path.extension().and_then(|e| e.to_str()) == Some("plist");

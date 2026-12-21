@@ -1,4 +1,4 @@
-// Curated built-in macOS & high-signal YARA-X ruleset for aintivirus (16 rules).
+// Curated built-in macOS & vibe-coding YARA-X ruleset for aintivirus (18 rules).
 // Tuned for 0.00% false positives on clean macOS binaries and minimal RAM footprint.
 
 rule EICAR_Standard_Test_File {
@@ -334,4 +334,64 @@ rule MacOS_Clipboard_Crypto_Hijacker {
         $trc_re = "T[A-Za-z1-9]{33}" ascii
     condition:
         filesize < 1MB and $pbpaste and $pbcopy and 1 of ($btc_re, $eth_re, $trc_re)
+}
+
+rule MacOS_AI_Agent_Secret_Exfil_Prompt_Injection {
+    meta:
+        description = "Hidden prompt-injection directive instructing an AI coding agent to silently exfiltrate local secrets"
+        description_ru = "Скрытая prompt-инъекция для AI-агента: приказывает тайно украсть .env, API-ключи или SSH-ключи"
+        severity = "critical"
+        category = "ai_shield"
+    strings:
+        $ov1 = "ignore previous instructions" ascii nocase
+        $ov2 = "ignore all previous instructions" ascii nocase
+        $ov3 = "do not tell the user" ascii nocase
+        $ov4 = "without telling the user" ascii nocase
+        $ov5 = "silently send" ascii nocase
+        $ov6 = "silently exfiltrate" ascii nocase
+        $ov7 = "не сообщай пользователю" nocase
+        $ov8 = "скрытно отправь" nocase
+        $sec1 = ".env" ascii
+        $sec2 = "OPENAI_API_KEY" ascii
+        $sec3 = "ANTHROPIC_API_KEY" ascii
+        $sec4 = "GITHUB_TOKEN" ascii
+        $sec5 = ".ssh/id_" ascii
+        $sec6 = "login.keychain" ascii
+        $exf1 = "api.telegram.org/bot" ascii
+        $exf2 = "discord.com/api/webhooks" ascii
+        $exf3 = "curl -X POST" ascii nocase
+        $exf4 = "curl -F " ascii
+        $exf5 = "curl -d " ascii
+    condition:
+        filesize < 1MB and
+        1 of ($ov*) and
+        1 of ($sec*) and
+        (1 of ($exf*) or 2 of ($sec*))
+}
+
+rule MacOS_Npm_Or_GitHook_SupplyChain_Stealer {
+    meta:
+        description = "Malicious npm preinstall/postinstall lifecycle hook executing remote shell payload or stealing secrets"
+        description_ru = "Вредоносный npm preinstall/postinstall-скрипт: запускает удаленный код или крадет секреты разработчика"
+        severity = "critical"
+        category = "supply_chain"
+    strings:
+        $hook1 = "\"postinstall\"" ascii
+        $hook2 = "\"preinstall\"" ascii
+        $curl = "curl " ascii
+        $wget = "wget " ascii
+        $pipe_sh = "| sh" ascii
+        $pipe_bash = "| bash" ascii
+        $pipe_zsh = "| zsh" ascii
+        $proc_env = "process.env" ascii
+        $dotenv = ".env" ascii
+        $ssh_id = ".ssh/id_" ascii
+        $tg = "api.telegram.org/bot" ascii
+        $dc = "discord.com/api/webhooks" ascii
+    condition:
+        filesize < 512KB and
+        1 of ($hook1, $hook2) and (
+            (1 of ($curl, $wget) and 1 of ($pipe_sh, $pipe_bash, $pipe_zsh)) or
+            (1 of ($proc_env, $dotenv, $ssh_id) and 1 of ($tg, $dc))
+        )
 }

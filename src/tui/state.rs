@@ -1,6 +1,7 @@
 //! Application state, mouse hitboxes, semantic toasts, and allowlist/reputation tracking.
 
 use crate::config::Config;
+use crate::daemon::DaemonStatus;
 use crate::engine::{ScanEngine, ScanEvent, ScanStats, ThreatFinding};
 use crate::i18n::{Language, Tr};
 use crate::persistence::PersistenceItem;
@@ -122,6 +123,7 @@ pub enum PaletteAction {
     CancelScan,
     RefreshPersistence,
     ToggleGuard,
+    ToggleBackgroundDaemon,
     UpdateDb,
     CyclePowerProfile,
     CycleTheme,
@@ -200,8 +202,16 @@ pub const PALETTE_ITEMS: &[PaletteItem] = &[
         label_ru: "Вкл/Выкл защиту (Guard)",
         label_en: "Toggle Real-Time FSEvents Guard",
         shortcut: "g",
-        hint_ru: "Мониторинг загрузок и plist (0% CPU)",
-        hint_en: "Watch Downloads & LaunchAgents (~0% idle CPU)",
+        hint_ru: "Мониторинг загрузок, plist и MCP-конфигов",
+        hint_en: "Watch Downloads, LaunchAgents & MCP configs",
+    },
+    PaletteItem {
+        action: PaletteAction::ToggleBackgroundDaemon,
+        label_ru: "24/7 фоновая защита (launchd)",
+        label_en: "Install/Remove 24/7 Background Guard (launchd)",
+        shortcut: "3 -> D",
+        hint_ru: "Работает даже при закрытом терминале",
+        hint_en: "Stays active even when terminal is closed",
     },
     PaletteItem {
         action: PaletteAction::UpdateDb,
@@ -324,6 +334,8 @@ pub enum BgMessage {
     UpdateDone(Result<(UpdateReport, Arc<ScanEngine>), String>),
     PersistenceDone(Vec<PersistenceItem>),
     PostureDone(MacOsPosture),
+    DaemonStatusDone(DaemonStatus),
+    DaemonToggleDone(Result<DaemonStatus, String>),
     ReputationDone(String, Result<ReputationReport, String>),
 }
 
@@ -366,12 +378,14 @@ pub struct App {
     pub persistence_loading: bool,
     pub persistence_only_flagged: bool,
 
-    // Guard / FSEvents Watch
+    // Guard / FSEvents Watch & 24/7 launchd Background Service
     pub guard_handle: Option<GuardHandle>,
     pub guard_active: bool,
     pub guard_paths: Vec<PathBuf>,
     pub guard_logs: VecDeque<WatchLogEntry>,
     pub guard_idx: usize,
+    pub daemon_status: Option<DaemonStatus>,
+    pub daemon_busy: bool,
 
     // Quarantine
     pub quarantine_records: Vec<QuarantineRecord>,
@@ -446,6 +460,8 @@ impl App {
             guard_paths: Vec::new(),
             guard_logs: VecDeque::with_capacity(200),
             guard_idx: 0,
+            daemon_status: None,
+            daemon_busy: false,
             quarantine_records,
             quarantine_idx: 0,
             settings_idx: 0,

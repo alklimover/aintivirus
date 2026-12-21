@@ -69,6 +69,15 @@ pub fn audit_macos_persistence() -> Vec<PersistenceItem> {
     );
     audit_crontabs(&mut items);
 
+    // Include Vibe-Coding / AI Shield MCP configs and global agent rules/skills
+    let ai_report = crate::ai_shield::audit_ai_shield(None);
+    for ai_item in ai_report.items {
+        // Show all MCP servers (so developers see their audited MCP inventory) and any flagged rules/skills
+        if ai_item.surface == crate::ai_shield::AiSurface::McpServer || ai_item.severity.is_some() {
+            items.push(ai_item.into_persistence_item());
+        }
+    }
+
     items.sort_by(|a, b| {
         b.severity
             .cmp(&a.severity)

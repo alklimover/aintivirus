@@ -21,7 +21,7 @@ Reproduce anytime on your own Mac with `av bench` or `./bench/run_bench.sh`:
 | --- | --- | --- |
 | **Cold Start (`av status`, built-in)** | **16.6 MB** RSS | SIP, Gatekeeper, FileVault, persistence audit & 16 curated macOS rules |
 | **Cold Start (`av status`, live community feeds)** | **40.9 MB** RSS | **68,729** SHA-256 signatures + **356** YARA-X rules (16 built-in + 340 macOS-lean YARA Forge Core) |
-| **Synthetic macOS Detection Suite (TPR)** | **18 / 18 (100%)** | EICAR, zipped EICAR, AMOS/Odyssey stealer, Gatekeeper bypass, zipped dropper, ClickFix, JXA, obfuscated Python, `DYLD_INSERT_LIBRARIES`, Keychain/SSH/Wallet/Clipboard stealers, reverse shell, `.pdf.command`, BiDi RLO spoofing, malicious LaunchAgent plist, fake `.app` script bundle |
+| **Synthetic macOS Detection Suite (TPR)** | **20 / 20 (100%)** | EICAR, zipped EICAR, AMOS/Odyssey stealer, Gatekeeper bypass, zipped dropper, ClickFix, JXA, obfuscated Python, `DYLD_INSERT_LIBRARIES`, Keychain/SSH/Wallet/Clipboard stealers, reverse shell, `.pdf.command`, BiDi RLO spoofing, malicious LaunchAgent plist, fake `.app` script bundle, trojan MCP config, invisible Unicode `.cursorrules` backdoor |
 | **Clean macOS `/usr/bin` (892 Mach-O binaries)** | **0 / 892 FPs (0.00%)** · **1.62s** Eco / **0.28s** Turbo (**3,209 files/s**) | **39.9 MB** RSS (`Eco`, built-in) · **50.3 MB** RSS (`Eco`, full 356 YARA rules + 68.7k hashes) |
 | **Clean Homebrew Cellar (39,485 files)** | **0 / 39,485 FPs (0.00%)** · **15.3s** Eco | **58.5 MB** peak memory footprint (`67.9 MB` RSS, persistent workers + streaming ZIP) |
 | **Warm Cache Repeat Scan (`/usr/bin`)** | **3 ms** (**297,333 files/s**) | Incremental `(dev, ino, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec, size)` cache (`AINTICC2`) |
@@ -71,8 +71,9 @@ cargo build --release
   2. **YARA-X Engine + YARA Forge Core**: 16 curated macOS rules (AMOS/Odyssey, ClickFix, `DYLD_INSERT_LIBRARIES`, JXA, obfuscated Python, Gatekeeper bypass, Keychain/SSH/Wallet/Clipboard stealers, `.app` `Info.plist` abuse, reflective Mach-O loaders) + 340 macOS-relevant YARA Forge Core rules.
   3. **Deep macOS Heuristics & Apple Code-Signing**: Pure-Rust `LC_CODE_SIGNATURE` `CS_ADHOC` (`0x0002`) blob parser, Apple `codesign -R="anchor apple generic"` verification, `goblin` Mach-O API & per-section peak entropy inspection, `.app/Contents/Info.plist` + `CFBundleExecutable` script checks, Unicode BiDi RLO filename spoofing, and magic-byte peeking on media extensions (catches scripts/Mach-O disguised as `.mp4`).
   4. **In-Memory Streaming ZIP Scanner**: Inspects archive payloads without extracting to disk, with O(N log N) checked-arithmetic overlap/zip-bomb protection.
-  5. **BlockBlock-Style Persistence Auditor & Guard**: Audits and watches `LaunchAgents`, `LaunchDaemons` (including `EnvironmentVariables` `DYLD_INSERT_LIBRARIES` & `com.apple.*` label masquerading), `crontabs`, extended shell profiles (`.zshrc`, `.zshenv`, `.zprofile`, `.zlogin`, `.bashrc`, `.profile`), and browser `NativeMessagingHosts`.
-  6. **Zero-Upload Cloud Hash Reputation (`av lookup` / `v` key)**: Optional on-demand SHA-256 lookup via CIRCL HashLookup and VirusTotal v3 (`VT_API_KEY`) — sends only the hash, never uploads files.
+  5. **BlockBlock-Style Persistence Auditor & 24/7 Guard (`av guard install`)**: Audits and watches `LaunchAgents`, `LaunchDaemons`, `crontabs`, extended shell profiles, and browser `NativeMessagingHosts`. Installs as a native macOS `launchd` Background agent (`dev.aintivirus.guard`) with macOS Notification Center alerts so protection stays active even when the terminal is closed or after reboot.
+  6. **Vibe-Coding & AI Agent Shield (`av ai-audit` / `av mcp`)**: Audits and watches MCP server configs (Claude Desktop/Code, Cursor, Windsurf, Antigravity/Gemini, VS Code, Codex CLI, workspace `.mcp.json`), detects invisible Unicode Tag (`U+E0000..=U+E007F`) / BiDi / stealth prompt-injection backdoors in `CLAUDE.md` / `AGENTS.md` / `.cursorrules` / `SKILL.md`, and flags malicious `package.json` `preinstall`/`postinstall` and `.git/hooks/*`.
+  7. **Zero-Upload Cloud Hash Reputation (`av lookup` / `v` key)**: Optional on-demand SHA-256 lookup via CIRCL HashLookup and VirusTotal v3 (`VT_API_KEY`) — sends only the hash, never uploads files.
 
 ## CLI Usage
 
@@ -81,8 +82,10 @@ av                                 # Launch interactive TUI (or Setup Wizard on 
 av setup                           # Re-open the interactive Setup Wizard & Tutorial
 av scan                            # Quick macOS scan (Downloads, Desktop, /tmp, LaunchAgents)
 av scan ~/Downloads                # Scan a specific folder or file
-av audit                           # Audit macOS LaunchAgents, LaunchDaemons, crontabs, shell & browser hooks
-av watch [--threats-only]          # Run lightweight FSEvents Guard (Downloads + LaunchAgents + shell hooks)
+av audit                           # Audit LaunchAgents, LaunchDaemons, crontabs, shell, browsers & MCP
+av ai-audit [PATH]                 # Vibe-Coding AI Shield: MCP configs, CLAUDE.md/.cursorrules/skills, npm & git hooks
+av guard install|status|uninstall  # 24/7 macOS launchd background Guard (works even when terminal is closed)
+av watch [--threats-only] [--notify] # Run lightweight FSEvents Guard in the foreground
 av update                          # Sync SHA-256 hash feed + macOS-lean YARA Forge Core over HTTPS
 av lookup <FILE_OR_SHA256>         # Zero-upload CIRCL HashLookup + optional VirusTotal v3 check
 av status                          # Mac security health score (SIP/Gatekeeper/FileVault), RAM & hardening
