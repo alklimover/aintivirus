@@ -392,7 +392,7 @@ mod tests {
         let restored = vault.restore(&rec.id).expect("restore");
         assert_eq!(restored, target);
         assert_eq!(fs::read(&target).expect("read restored"), payload);
-        assert!(vault.list().expect("list").is_empty());
+        assert_eq!(vault.list().expect("list").len(), 0);
     }
 
     #[test]

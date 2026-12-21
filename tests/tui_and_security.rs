@@ -73,7 +73,7 @@ fn tui_renders_all_screens_and_modals_across_80x24_100x30_120x35_ru_and_en() {
             ] {
                 app.wizard_step = step;
                 let frame = render_to_string(&mut app, w, h);
-                assert!(!frame.trim().is_empty());
+                assert_ne!(frame.trim(), "");
             }
 
             // 2. All 5 Main tabs
@@ -93,7 +93,7 @@ fn tui_renders_all_screens_and_modals_across_80x24_100x30_120x35_ru_and_en() {
             for tab in Tab::ALL {
                 app.tab = tab;
                 let frame = render_to_string(&mut app, w, h);
-                assert!(!frame.trim().is_empty());
+                assert_ne!(frame.trim(), "");
             }
 
             // 3. Verify CustomPathInput input field is VISIBLE even at 80x24!
@@ -128,7 +128,7 @@ fn tui_renders_all_screens_and_modals_across_80x24_100x30_120x35_ru_and_en() {
             ] {
                 app.modal = modal;
                 let f = render_to_string(&mut app, w, h);
-                assert!(!f.trim().is_empty());
+                assert_ne!(f.trim(), "");
             }
         }
     }
@@ -242,7 +242,7 @@ fn synthetic_macos_20_case_tpr_suite_achieves_100_percent() {
             .filter(|c| !c.detected)
             .collect::<Vec<_>>()
     );
-    assert!(report.false_positive_files.is_empty());
+    assert_eq!(report.false_positive_files, Vec::<String>::new());
 }
 
 #[test]

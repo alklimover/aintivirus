@@ -44,7 +44,9 @@ pub fn check_zip_overlaps_safe(
         if comp == 0 {
             continue;
         }
-        let start = file.data_start();
+        let Some(start) = file.data_start() else {
+            return Err("ZIP entry missing valid data_start offset (crafted archive)".into());
+        };
         let Some(end) = start.checked_add(comp) else {
             return Err("ZIP64 compressed_size arithmetic overflow (crafted archive)".into());
         };
@@ -92,7 +94,9 @@ where
             continue;
         }
 
-        let inner_name = file.name().to_string();
+        let inner_name = file
+            .name()
+            .map_or_else(|_| format!("entry_{i}"), std::borrow::Cow::into_owned);
         let declared = file.size();
         let compressed = file.compressed_size().max(1);
         // Flag extreme zip-bomb ratio (> 100x AND > 64 MB declared) without false-positiving normal JSON/logs

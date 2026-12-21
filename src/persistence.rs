@@ -832,7 +832,7 @@ mod tests {
 
         let item = inspect_plist(&plist_path, "User LaunchAgent").expect("inspect");
         assert_eq!(item.severity, Some(Severity::Critical));
-        assert!(!item.findings.is_empty());
+        assert_ne!(item.findings, Vec::<String>::new());
     }
 
     #[test]
