@@ -141,35 +141,57 @@ fn fetch_and_install_yara_feed(yara_url: &str) -> Result<usize, UpdateError> {
     Ok(count)
 }
 
+const MAX_YARA_UNCOMPRESSED_BYTES: u64 = 24 * 1024 * 1024; // 24 MB cap for YARA Forge Core
+
 fn extract_yara_from_zip(zip_bytes: &[u8]) -> Result<String, UpdateError> {
-    match archive::inspect_zip_in_memory(zip_bytes) {
-        archive::ArchiveInspectResult::ZipBombSuspected(reason) => {
-            Err(UpdateError::UnsafeArchive(reason))
-        }
-        archive::ArchiveInspectResult::NotZip => {
-            Err(UpdateError::UnsafeArchive("invalid zip archive".into()))
-        }
-        archive::ArchiveInspectResult::Entries(entries) => {
-            let mut combined = String::new();
-            for entry in entries {
-                let is_yara = std::path::Path::new(&entry.inner_name)
-                    .extension()
-                    .is_some_and(|e| {
-                        e.eq_ignore_ascii_case("yar") || e.eq_ignore_ascii_case("yara")
-                    });
-                if is_yara {
-                    combined.push_str(&String::from_utf8_lossy(&entry.bytes));
-                    combined.push('\n');
-                }
-            }
-            if combined.is_empty() {
-                return Err(UpdateError::InvalidYara(
-                    "archive contained no .yar/.yara rule files".into(),
-                ));
-            }
-            Ok(combined)
-        }
+    let mut z = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes))
+        .map_err(|_| UpdateError::UnsafeArchive("invalid zip archive".into()))?;
+
+    if let Ok(true) = z.has_overlapping_files() {
+        return Err(UpdateError::UnsafeArchive(
+            "overlapping compressed streams detected".into(),
+        ));
     }
+
+    let mut combined = String::new();
+    let mut total_read: u64 = 0;
+
+    for i in 0..z.len().min(64) {
+        let Ok(file) = z.by_index(i) else {
+            continue;
+        };
+        if file.is_dir() {
+            continue;
+        }
+        let is_yara = std::path::Path::new(file.name())
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("yar") || e.eq_ignore_ascii_case("yara"));
+        if !is_yara {
+            continue;
+        }
+
+        let remaining = MAX_YARA_UNCOMPRESSED_BYTES.saturating_sub(total_read);
+        if remaining == 0 {
+            return Err(UpdateError::TooLarge);
+        }
+
+        let mut buf = Vec::new();
+        file.take(remaining.saturating_add(1))
+            .read_to_end(&mut buf)?;
+        if (buf.len() as u64) > remaining {
+            return Err(UpdateError::TooLarge);
+        }
+        total_read = total_read.saturating_add(buf.len() as u64);
+        combined.push_str(&String::from_utf8_lossy(&buf));
+        combined.push('\n');
+    }
+
+    if combined.is_empty() {
+        return Err(UpdateError::InvalidYara(
+            "archive contained no .yar/.yara rule files".into(),
+        ));
+    }
+    Ok(combined)
 }
 
 fn fetch_https_bytes(url: &str, max_bytes: u64) -> Result<Vec<u8>, UpdateError> {

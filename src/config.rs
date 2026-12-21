@@ -128,8 +128,8 @@ impl Default for Config {
                 "nef".into(),
             ],
             watch_paths,
-            // abuse.ch MalwareBazaar recent SHA-256 text feed (free, open, no API key required)
-            hash_feed_url: "https://bazaar.abuse.ch/export/txt/sha256/recent/".into(),
+            // Open-source daily MalwareBazaar + URLhaus SHA-256 feed (zero API key required)
+            hash_feed_url: "https://raw.githubusercontent.com/romainmarcoux/malicious-hash/main/full-hash-sha256-aa.txt".into(),
             yara_feed_url: Some(
                 "https://github.com/YARAHQ/yara-forge/releases/latest/download/yara-forge-rules-core.zip"
                     .into(),

@@ -57,9 +57,9 @@ impl YaraEngine {
             }
             extra_paths.sort();
             for p in extra_paths {
-                // Hard cap external rule file size to 8 MB to prevent memory abuse
+                // Hard cap external rule file size to 24 MB (YARA Forge Core is ~9-12 MB uncompressed)
                 if let Ok(meta) = fs::metadata(&p)
-                    && meta.len() <= 8 * 1024 * 1024
+                    && meta.len() <= 24 * 1024 * 1024
                     && let Ok(text) = fs::read_to_string(&p)
                 {
                     let name = p
@@ -100,8 +100,8 @@ impl YaraEngine {
             });
         }
 
-        // Compile fresh
-        let mut compiler = yara_x::Compiler::new();
+        // Compile fresh (relaxed_re_syntax + ignore legacy modules for YARA Forge compatibility)
+        let mut compiler = Self::new_compiler();
         for (name, src) in &sources {
             // If an external rule fails to compile, do NOT break built-in protection
             if name == "builtin_macos.yar" {
@@ -131,9 +131,17 @@ impl YaraEngine {
         })
     }
 
+    fn new_compiler<'a>() -> yara_x::Compiler<'a> {
+        let mut compiler = yara_x::Compiler::new();
+        compiler.relaxed_re_syntax(true);
+        compiler.ignore_module("cuckoo");
+        compiler.ignore_module("magic");
+        compiler
+    }
+
     /// Validate candidate YARA-X source in memory before writing to disk.
     pub fn validate_source(src: &str) -> Result<usize, YaraError> {
-        let mut compiler = yara_x::Compiler::new();
+        let mut compiler = Self::new_compiler();
         compiler
             .add_source(src)
             .map_err(|e| YaraError::Compile(e.to_string()))?;
