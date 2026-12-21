@@ -163,10 +163,16 @@ fn drain_background(app: &mut App) {
                 match res {
                     Ok((report, new_engine)) => {
                         app.engine = new_engine;
-                        app.status_message = format!(
-                            "✓ Synced {} SHA-256 malware signatures",
-                            report.hashes_loaded
-                        );
+                        app.status_message = match report.yara_rules_updated {
+                            Some(y) => format!(
+                                "✓ Synced {} SHA-256 hashes + {y} YARA rules",
+                                report.hashes_loaded
+                            ),
+                            None => format!(
+                                "✓ Synced {} SHA-256 malware signatures",
+                                report.hashes_loaded
+                            ),
+                        };
                     }
                     Err(e) => {
                         app.status_message = format!("Update failed: {e}");

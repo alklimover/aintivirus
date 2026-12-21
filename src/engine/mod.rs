@@ -1,5 +1,6 @@
 //! Core multi-layered detection engine with macOS Eco/Balanced/Turbo scheduling.
 
+pub mod archive;
 pub mod cache;
 pub mod hash_db;
 pub mod heuristics;
@@ -134,20 +135,87 @@ impl ScanEngine {
 
     /// Scan a single file synchronously (used by Watch Mode, single-file CLI, and tests).
     pub fn scan_single_file(&self, path: &Path, config: &Config) -> Option<ThreatFinding> {
-        let snapshot = platform::read_regular_file_bounded(path, config.max_file_size_bytes())
+        let mut buf = Vec::new();
+        let meta = platform::read_regular_file_into(path, config.max_file_size_bytes(), &mut buf)
             .ok()
             .flatten()?;
-        self.evaluate_snapshot(path, &snapshot, config.heuristic_threshold)
+        let mut scanner = self.yara.new_scanner();
+        self.evaluate_buffer(
+            &mut scanner,
+            path,
+            &buf,
+            meta.mode,
+            config.heuristic_threshold,
+            config.scan_archives,
+        )
     }
 
-    fn evaluate_snapshot(
+    fn evaluate_buffer(
         &self,
+        scanner: &mut yara_x::Scanner<'_>,
         path: &Path,
-        snapshot: &platform::SafeFileSnapshot,
+        bytes: &[u8],
+        mode: u32,
         heuristic_threshold: u8,
+        scan_archives: bool,
+    ) -> Option<ThreatFinding> {
+        if let Some(hit) =
+            self.evaluate_bytes(scanner, path, bytes, mode, heuristic_threshold, false)
+        {
+            return Some(hit);
+        }
+
+        // Layer 4: Safe bounded in-memory ZIP archive inspection (streams 1 entry at a time)
+        if scan_archives && archive::is_zip_magic(bytes) {
+            match archive::scan_zip_streaming(bytes, |inner_name, entry_bytes| {
+                let virtual_path = PathBuf::from(format!("{}!{inner_name}", path.display()));
+                let mut inner_hit = self.evaluate_bytes(
+                    scanner,
+                    &virtual_path,
+                    entry_bytes,
+                    0o644,
+                    heuristic_threshold,
+                    true,
+                )?;
+                inner_hit.description = format!(
+                    "Inside archive entry '{inner_name}': {}",
+                    inner_hit.description
+                );
+                inner_hit.path = path.to_path_buf();
+                Some(inner_hit)
+            }) {
+                Err(reason) => {
+                    let sha_hex = hex::encode(Sha256::digest(bytes));
+                    return Some(ThreatFinding {
+                        path: path.to_path_buf(),
+                        sha256: sha_hex,
+                        severity: Severity::High,
+                        layer: DetectionLayer::Heuristic,
+                        rule_name: "Archive.ZipBomb.Suspected".into(),
+                        description: reason,
+                        score: 90,
+                        detected_at: Utc::now(),
+                    });
+                }
+                Ok(Some(hit)) => return Some(hit),
+                Ok(None) => {}
+            }
+        }
+
+        None
+    }
+
+    fn evaluate_bytes(
+        &self,
+        scanner: &mut yara_x::Scanner<'_>,
+        path: &Path,
+        bytes: &[u8],
+        mode: u32,
+        heuristic_threshold: u8,
+        virtual_entry: bool,
     ) -> Option<ThreatFinding> {
         // Layer 1: SHA-256 O(log N) mmap lookup
-        let digest: [u8; 32] = Sha256::digest(&snapshot.bytes).into();
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
         let sha_hex = hex::encode(digest);
 
         if let Some(sig_name) = self.hash_db.contains(&digest) {
@@ -163,8 +231,8 @@ impl ScanEngine {
             });
         }
 
-        // Layer 2: YARA-X rules
-        let yara_hits = self.yara.scan_bytes(&snapshot.bytes);
+        // Layer 2: YARA-X rules (reusing per-thread scanner)
+        let yara_hits = YaraEngine::scan_bytes_with(scanner, bytes);
         if let Some(first) = yara_hits.first() {
             let severity = match first.severity.as_str() {
                 "critical" => Severity::Critical,
@@ -190,7 +258,11 @@ impl ScanEngine {
         }
 
         // Layer 3: Pure-Rust macOS heuristics
-        let heur = heuristics::analyze(path, &snapshot.bytes, snapshot.mode);
+        let heur = if virtual_entry {
+            heuristics::analyze_virtual(path, bytes)
+        } else {
+            heuristics::analyze(path, bytes, mode)
+        };
         if heur.score >= heuristic_threshold {
             let severity = if heur.score >= 85 {
                 Severity::High
@@ -284,83 +356,97 @@ impl ScanEngine {
             .build();
 
         let run_work = || {
-            candidates.par_iter().for_each(|path| {
-                if cancel.load(Ordering::Relaxed) {
-                    return;
-                }
-
-                // Fast metadata check for incremental clean cache before opening file
-                if let Some(ref cache_mtx) = cache
-                    && let Ok(meta) = std::fs::symlink_metadata(path)
-                {
-                    if !meta.file_type().is_file() || meta.len() > max_bytes {
-                        files_skipped.fetch_add(1, Ordering::Relaxed);
+            candidates.par_iter().for_each_init(
+                || {
+                    (
+                        self.yara.new_scanner(),
+                        Vec::<u8>::with_capacity(256 * 1024),
+                    )
+                },
+                |(scanner, read_buf), path| {
+                    if cancel.load(Ordering::Relaxed) {
                         return;
                     }
-                    if let Ok(guard) = cache_mtx.lock()
-                        && guard.is_clean(meta.dev(), meta.ino(), meta.mtime(), meta.len())
+
+                    // Fast metadata check for incremental clean cache before opening file
+                    if let Some(ref cache_mtx) = cache
+                        && let Ok(meta) = std::fs::symlink_metadata(path)
                     {
-                        files_cached.fetch_add(1, Ordering::Relaxed);
-                        maybe_emit_progress(
-                            &last_emit,
-                            tx,
-                            path,
-                            &files_seen,
-                            &files_scanned,
-                            &files_cached,
-                            &files_skipped,
-                            &bytes_scanned,
-                            &threats_found,
-                            start,
-                        );
-                        return;
-                    }
-                }
-
-                match platform::read_regular_file_bounded(path, max_bytes) {
-                    Ok(Some(snapshot)) => {
-                        bytes_scanned.fetch_add(snapshot.bytes.len() as u64, Ordering::Relaxed);
-                        files_scanned.fetch_add(1, Ordering::Relaxed);
-
-                        if let Some(finding) =
-                            self.evaluate_snapshot(path, &snapshot, config.heuristic_threshold)
+                        if !meta.file_type().is_file() || meta.len() > max_bytes {
+                            files_skipped.fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
+                        if let Ok(guard) = cache_mtx.lock()
+                            && guard.is_clean(meta.dev(), meta.ino(), meta.mtime(), meta.len())
                         {
-                            threats_found.fetch_add(1, Ordering::Relaxed);
-                            let _ = tx.send(ScanEvent::Threat(finding));
-                        } else if let Some(ref cache_mtx) = cache
-                            && let Ok(mut guard) = cache_mtx.lock()
-                        {
-                            guard.mark_clean(
-                                snapshot.dev,
-                                snapshot.ino,
-                                snapshot.mtime_secs,
-                                snapshot.total_size,
+                            files_cached.fetch_add(1, Ordering::Relaxed);
+                            maybe_emit_progress(
+                                &last_emit,
+                                tx,
+                                path,
+                                &files_seen,
+                                &files_scanned,
+                                &files_cached,
+                                &files_skipped,
+                                &bytes_scanned,
+                                &threats_found,
+                                start,
                             );
+                            return;
                         }
                     }
-                    _ => {
-                        files_skipped.fetch_add(1, Ordering::Relaxed);
+
+                    match platform::read_regular_file_into(path, max_bytes, read_buf) {
+                        Ok(Some(meta)) => {
+                            let snap_len = read_buf.len();
+                            bytes_scanned.fetch_add(snap_len as u64, Ordering::Relaxed);
+                            files_scanned.fetch_add(1, Ordering::Relaxed);
+
+                            if let Some(finding) = self.evaluate_buffer(
+                                scanner,
+                                path,
+                                read_buf,
+                                meta.mode,
+                                config.heuristic_threshold,
+                                config.scan_archives,
+                            ) {
+                                threats_found.fetch_add(1, Ordering::Relaxed);
+                                let _ = tx.send(ScanEvent::Threat(finding));
+                            } else if let Some(ref cache_mtx) = cache
+                                && let Ok(mut guard) = cache_mtx.lock()
+                            {
+                                guard.mark_clean(
+                                    meta.dev,
+                                    meta.ino,
+                                    meta.mtime_secs,
+                                    meta.total_size,
+                                );
+                            }
+                        }
+                        _ => {
+                            files_skipped.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
-                }
 
-                // Gentle yield in Eco mode to keep CPU ultra-cool on fanless MacBooks
-                if profile == PowerProfile::Eco {
-                    std::thread::yield_now();
-                }
+                    // Gentle yield in Eco mode to keep CPU ultra-cool on fanless MacBooks
+                    if profile == PowerProfile::Eco {
+                        std::thread::yield_now();
+                    }
 
-                maybe_emit_progress(
-                    &last_emit,
-                    tx,
-                    path,
-                    &files_seen,
-                    &files_scanned,
-                    &files_cached,
-                    &files_skipped,
-                    &bytes_scanned,
-                    &threats_found,
-                    start,
-                );
-            });
+                    maybe_emit_progress(
+                        &last_emit,
+                        tx,
+                        path,
+                        &files_seen,
+                        &files_scanned,
+                        &files_cached,
+                        &files_skipped,
+                        &bytes_scanned,
+                        &threats_found,
+                        start,
+                    );
+                },
+            );
         };
 
         if let Ok(pool) = pool {

@@ -23,15 +23,13 @@ pub struct SafeFileSnapshot {
     pub truncated: bool,
 }
 
-/// Open a file defensively:
-/// - `O_NOFOLLOW`: refuses symlinks (eliminates symlink-race / TOCTOU traps).
-/// - `O_NONBLOCK`: never hangs on named pipes (FIFOs) or special devices.
-/// - Verifies `fstat` is a regular file (`S_ISREG`) AFTER opening the fd.
-/// - Reads at most `max_bytes` to prevent OOM from giant or sparse files.
-pub fn read_regular_file_bounded(
+/// Open a file defensively and read into a caller-owned reusable buffer (eliminates
+/// per-file heap churn and macOS `libmalloc` large-allocation retention during big scans).
+pub fn read_regular_file_into(
     path: &Path,
     max_bytes: u64,
-) -> io::Result<Option<SafeFileSnapshot>> {
+    buf: &mut Vec<u8>,
+) -> io::Result<Option<SafeFileMeta>> {
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -47,24 +45,57 @@ pub fn read_regular_file_bounded(
         return Ok(None);
     }
 
-    let cap = usize::try_from(total_size.min(max_bytes)).unwrap_or(0);
-    let mut bytes = Vec::with_capacity(cap.min(4 * 1024 * 1024));
+    buf.clear();
     let mut limited = (&mut file).take(max_bytes.saturating_add(1));
-    limited.read_to_end(&mut bytes)?;
+    limited.read_to_end(buf)?;
 
-    let truncated = (bytes.len() as u64) > max_bytes;
+    let truncated = (buf.len() as u64) > max_bytes;
     if truncated {
-        bytes.truncate(usize::try_from(max_bytes).unwrap_or(0));
+        buf.truncate(usize::try_from(max_bytes).unwrap_or(0));
     }
 
-    Ok(Some(SafeFileSnapshot {
-        bytes,
+    Ok(Some(SafeFileMeta {
         total_size,
         dev: meta.dev(),
         ino: meta.ino(),
         mtime_secs: meta.mtime(),
         mode: meta.mode(),
         truncated,
+    }))
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SafeFileMeta {
+    pub total_size: u64,
+    pub dev: u64,
+    pub ino: u64,
+    pub mtime_secs: i64,
+    pub mode: u32,
+    pub truncated: bool,
+}
+
+/// Open a file defensively:
+/// - `O_NOFOLLOW`: refuses symlinks (eliminates symlink-race / TOCTOU traps).
+/// - `O_NONBLOCK`: never hangs on named pipes (FIFOs) or special devices.
+/// - Verifies `fstat` is a regular file (`S_ISREG`) AFTER opening the fd.
+/// - Reads at most `max_bytes` to prevent OOM from giant or sparse files.
+pub fn read_regular_file_bounded(
+    path: &Path,
+    max_bytes: u64,
+) -> io::Result<Option<SafeFileSnapshot>> {
+    let mut bytes = Vec::new();
+    let Some(m) = read_regular_file_into(path, max_bytes, &mut bytes)? else {
+        return Ok(None);
+    };
+
+    Ok(Some(SafeFileSnapshot {
+        bytes,
+        total_size: m.total_size,
+        dev: m.dev,
+        ino: m.ino,
+        mtime_secs: m.mtime_secs,
+        mode: m.mode,
+        truncated: m.truncated,
     }))
 }
 
@@ -279,6 +310,75 @@ fn probe_cmd(bin: &str, args: &[&str], expected_substr: &str) -> Option<bool> {
     );
     let lower = combined.to_ascii_lowercase();
     Some(lower.contains(&expected_substr.to_ascii_lowercase()))
+}
+
+/// Apple code-signature verification state for a Mach-O binary on macOS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeSignStatus {
+    /// Valid Apple or Developer ID signature.
+    ValidSigned,
+    /// Signed only ad-hoc (`Signature=adhoc`), no trusted Apple/Developer ID authority.
+    AdHoc,
+    /// No code signature present.
+    Unsigned,
+    /// Signature exists but verification FAILED (tampered or corrupted binary).
+    InvalidTampered,
+    /// Could not determine (non-macOS or unreadable).
+    Unknown,
+}
+
+/// Inspect Apple code signature status using fixed `/usr/bin/codesign` with `--` argument guard.
+/// Never invokes a shell and never interpolates untrusted paths.
+#[cfg(target_os = "macos")]
+pub fn inspect_apple_codesign(path: &Path) -> CodeSignStatus {
+    let Ok(display) = std::process::Command::new("/usr/bin/codesign")
+        .args(["--display", "--verbose=2", "--"])
+        .arg(path)
+        .output()
+    else {
+        return CodeSignStatus::Unknown;
+    };
+
+    let info = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&display.stdout),
+        String::from_utf8_lossy(&display.stderr)
+    );
+    let lower = info.to_ascii_lowercase();
+
+    if lower.contains("code object is not signed at all") {
+        return CodeSignStatus::Unsigned;
+    }
+
+    let is_adhoc = lower.contains("signature=adhoc");
+
+    // Verify cryptographic signature integrity
+    let Ok(verify) = std::process::Command::new("/usr/bin/codesign")
+        .args(["--verify", "--strict", "--"])
+        .arg(path)
+        .output()
+    else {
+        return if is_adhoc {
+            CodeSignStatus::AdHoc
+        } else {
+            CodeSignStatus::Unknown
+        };
+    };
+
+    if !verify.status.success() {
+        return CodeSignStatus::InvalidTampered;
+    }
+
+    if is_adhoc {
+        CodeSignStatus::AdHoc
+    } else {
+        CodeSignStatus::ValidSigned
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn inspect_apple_codesign(_path: &Path) -> CodeSignStatus {
+    CodeSignStatus::Unknown
 }
 
 #[cfg(test)]

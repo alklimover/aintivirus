@@ -207,53 +207,82 @@ fn inspect_plist(path: &Path, kind: &str) -> Option<PersistenceItem> {
     })
 }
 
+/// Inspect a single persistence file (used by real-time BlockBlock-style FSEvents Guard).
+pub fn inspect_single_persistence_file(path: &Path) -> Option<PersistenceItem> {
+    if path.extension().and_then(|e| e.to_str()) == Some("plist") {
+        let s = path.to_string_lossy();
+        let kind = if s.contains("/Library/LaunchDaemons/") {
+            "System LaunchDaemon"
+        } else if s.starts_with("/Library/LaunchAgents/") {
+            "System LaunchAgent"
+        } else {
+            "User LaunchAgent"
+        };
+        return inspect_plist(path, kind);
+    }
+
+    let name = path.file_name().and_then(|n| n.to_str())?;
+    if matches!(name, ".zshrc" | ".zprofile" | ".bashrc" | ".bash_profile") {
+        let mut out = Vec::new();
+        if let Some(parent) = path.parent() {
+            audit_single_shell_profile(parent, name, &mut out);
+        }
+        return out.into_iter().next();
+    }
+    None
+}
+
 fn audit_shell_profiles(home: &Path, out: &mut Vec<PersistenceItem>) {
     for rel in [".zshrc", ".zprofile", ".bashrc", ".bash_profile"] {
-        let path = home.join(rel);
-        let Ok(Some(snap)) = platform::read_regular_file_bounded(&path, 512 * 1024) else {
+        audit_single_shell_profile(home, rel, out);
+    }
+}
+
+fn audit_single_shell_profile(home: &Path, rel: &str, out: &mut Vec<PersistenceItem>) {
+    let path = home.join(rel);
+    let Ok(Some(snap)) = platform::read_regular_file_bounded(&path, 512 * 1024) else {
+        return;
+    };
+    let text = String::from_utf8_lossy(&snap.bytes);
+    let mut findings = Vec::new();
+    let mut severity: Option<Severity> = None;
+
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
-        };
-        let text = String::from_utf8_lossy(&snap.bytes);
-        let mut findings = Vec::new();
-        let mut severity: Option<Severity> = None;
-
-        for (idx, line) in text.lines().enumerate() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            let lower = trimmed.to_ascii_lowercase();
-            let line_no = idx + 1;
-
-            if (lower.contains("curl ") || lower.contains("wget "))
-                && (lower.contains("| sh") || lower.contains("| bash") || lower.contains("| zsh"))
-            {
-                findings.push(format!("Line {line_no}: remote curl/wget piped into shell"));
-                severity = Some(Severity::Critical);
-            } else if (lower.contains("base64 -d") || lower.contains("base64 -D"))
-                && (lower.contains("| sh") || lower.contains("| bash") || lower.contains("eval"))
-            {
-                findings.push(format!("Line {line_no}: obfuscated base64 execution"));
-                if severity.is_none_or(|s| Severity::High > s) {
-                    severity = Some(Severity::High);
-                }
-            } else if lower.contains("osascript") && lower.contains("hidden answer") {
-                findings.push(format!("Line {line_no}: osascript hidden password dialog"));
-                severity = Some(Severity::Critical);
-            }
         }
+        let lower = trimmed.to_ascii_lowercase();
+        let line_no = idx + 1;
 
-        if !findings.is_empty() {
-            out.push(PersistenceItem {
-                kind: "Shell Profile".into(),
-                label: rel.into(),
-                plist_path: path,
-                command: "Interactive shell startup hook".into(),
-                run_at_load: true,
-                severity,
-                findings,
-            });
+        if (lower.contains("curl ") || lower.contains("wget "))
+            && (lower.contains("| sh") || lower.contains("| bash") || lower.contains("| zsh"))
+        {
+            findings.push(format!("Line {line_no}: remote curl/wget piped into shell"));
+            severity = Some(Severity::Critical);
+        } else if (lower.contains("base64 -d") || lower.contains("base64 -D"))
+            && (lower.contains("| sh") || lower.contains("| bash") || lower.contains("eval"))
+        {
+            findings.push(format!("Line {line_no}: obfuscated base64 execution"));
+            if severity.is_none_or(|s| Severity::High > s) {
+                severity = Some(Severity::High);
+            }
+        } else if lower.contains("osascript") && lower.contains("hidden answer") {
+            findings.push(format!("Line {line_no}: osascript hidden password dialog"));
+            severity = Some(Severity::Critical);
         }
+    }
+
+    if !findings.is_empty() {
+        out.push(PersistenceItem {
+            kind: "Shell Profile".into(),
+            label: rel.into(),
+            plist_path: path,
+            command: "Interactive shell startup hook".into(),
+            run_at_load: true,
+            severity,
+            findings,
+        });
     }
 }
 

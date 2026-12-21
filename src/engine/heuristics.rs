@@ -1,12 +1,13 @@
 //! Pure-Rust macOS heuristic analyzer.
 //!
-//! Zero external dependencies, zero panics on untrusted bytes. Inspects:
+//! Zero panics on untrusted bytes. Inspects:
 //! - Masquerading double extensions (e.g., `invoice.pdf.command`, `photo.jpg.app`)
-//! - Mach-O structure via `goblin` (unsigned / packed / high-entropy binaries in staging dirs)
+//! - Mach-O structure via `goblin` (code signature, suspicious spyware/keychain/injection APIs,
+//!   Shannon entropy, and Apple `codesign` tampering verification for staging binaries)
 //! - High-signal malicious shell/AppleScript/plist behaviors
 
-use crate::platform;
-use goblin::mach::{Mach, load_command::CommandVariant};
+use crate::platform::{self, CodeSignStatus};
+use goblin::mach::{Mach, MachO, load_command::CommandVariant};
 use std::path::Path;
 
 #[derive(Debug, Clone)]
@@ -47,8 +48,43 @@ const SCRIPT_EXTS: &[&str] = &[
     "js",
 ];
 
+/// High-risk macOS APIs commonly abused by zero-day infostealers, keyloggers, and injectors.
+const SENSITIVE_MACOS_APIS: &[(&str, &str)] = &[
+    ("SecItemCopyMatching", "Keychain secret read"),
+    ("SecKeychainFindGenericPassword", "Keychain password dump"),
+    (
+        "SecKeychainFindInternetPassword",
+        "Keychain internet password dump",
+    ),
+    (
+        "CGEventTapCreate",
+        "Global keyboard/input hook (keylogger API)",
+    ),
+    ("CGWindowListCreateImage", "Screen capture API"),
+    ("mach_vm_write", "Cross-process memory injection"),
+    ("task_for_pid", "Process handle hijacking"),
+    (
+        "AuthorizationExecuteWithPrivileges",
+        "Deprecated privilege escalation API",
+    ),
+];
+
 /// Evaluate a file heuristically and return a 0..=100 risk score with human-readable reasons.
 pub fn analyze(path: &Path, bytes: &[u8], mode: u32) -> HeuristicReport {
+    analyze_with_options(path, bytes, mode, true)
+}
+
+/// Evaluate an in-memory buffer (e.g., extracted from a ZIP archive) without disk `codesign`/`xattr`.
+pub fn analyze_virtual(virtual_path: &Path, bytes: &[u8]) -> HeuristicReport {
+    analyze_with_options(virtual_path, bytes, 0o644, false)
+}
+
+fn analyze_with_options(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    allow_fs_probes: bool,
+) -> HeuristicReport {
     let mut score: u16 = 0;
     let mut reasons = Vec::new();
 
@@ -82,24 +118,58 @@ pub fn analyze(path: &Path, bytes: &[u8], mode: u32) -> HeuristicReport {
         reasons.push("Hidden executable file inside Downloads/Desktop/tmp".into());
     }
 
-    // 3. Mach-O binary inspection (safe parser via goblin)
+    // 3. Mach-O binary inspection (safe parser via goblin + optional Apple codesign check)
     if is_macho_magic(bytes) {
         let entropy = shannon_entropy(&bytes[..bytes.len().min(512 * 1024)]);
-        let signed = macho_has_code_signature(bytes);
+        let (has_lc_sig, risky_apis) = inspect_macho(bytes);
 
-        if !signed && in_staging_dir {
+        let cs_status = if allow_fs_probes && (in_staging_dir || !has_lc_sig) {
+            platform::inspect_apple_codesign(path)
+        } else if has_lc_sig {
+            CodeSignStatus::Unknown
+        } else {
+            CodeSignStatus::Unsigned
+        };
+
+        let untrusted_sig = matches!(
+            cs_status,
+            CodeSignStatus::Unsigned | CodeSignStatus::AdHoc | CodeSignStatus::InvalidTampered
+        );
+
+        if cs_status == CodeSignStatus::InvalidTampered {
+            score += 65;
+            reasons.push("Apple code signature INVALID (binary tampered or corrupted)".into());
+        } else if (!has_lc_sig || untrusted_sig) && in_staging_dir {
             score += 30;
-            reasons.push("Unsigned Mach-O binary in Downloads/Desktop/tmp".into());
+            reasons.push("Unsigned or ad-hoc signed Mach-O binary in Downloads/Desktop/tmp".into());
         }
-        if entropy > 7.45 {
+
+        if entropy > 7.45 && (!has_lc_sig || in_staging_dir) {
             score += 25;
             reasons.push(format!(
-                "Very high binary entropy ({entropy:.2} — possible packer/obfuscation)"
+                "Very high Mach-O entropy ({entropy:.2} — possible packer/obfuscation)"
             ));
         }
-        if !signed && in_staging_dir && platform::has_quarantine_xattr(path) {
+
+        if !risky_apis.is_empty()
+            && ((!has_lc_sig || untrusted_sig) && (in_staging_dir || risky_apis.len() >= 2))
+        {
+            let api_pts = (risky_apis.len() as u16 * 20).min(45);
+            score += api_pts;
+            reasons.push(format!(
+                "Unsigned/ad-hoc Mach-O imports sensitive macOS APIs: {}",
+                risky_apis.join(", ")
+            ));
+        }
+
+        if allow_fs_probes
+            && (!has_lc_sig || untrusted_sig)
+            && in_staging_dir
+            && platform::has_quarantine_xattr(path)
+        {
             score += 15;
-            reasons.push("Downloaded from internet (com.apple.quarantine) & unsigned".into());
+            reasons
+                .push("Downloaded from internet (com.apple.quarantine) & not Apple-signed".into());
         }
     }
 
@@ -174,29 +244,61 @@ fn is_macho_magic(bytes: &[u8]) -> bool {
     )
 }
 
-fn macho_has_code_signature(bytes: &[u8]) -> bool {
+fn inspect_macho(bytes: &[u8]) -> (bool, Vec<&'static str>) {
+    let mut has_sig = false;
+    let mut found_apis: Vec<&'static str> = Vec::new();
+
     match Mach::parse(bytes) {
-        Ok(Mach::Binary(macho)) => macho
-            .load_commands
-            .iter()
-            .any(|lc| matches!(lc.command, CommandVariant::CodeSignature(_))),
+        Ok(Mach::Binary(macho)) => {
+            collect_macho_features(&macho, &mut has_sig, &mut found_apis);
+        }
         Ok(Mach::Fat(fat)) => {
             for arch in fat.iter_arches().flatten() {
                 let start = arch.offset as usize;
                 let end = start.saturating_add(arch.size as usize);
                 if end <= bytes.len()
                     && let Ok(Mach::Binary(macho)) = Mach::parse(&bytes[start..end])
-                    && macho
-                        .load_commands
-                        .iter()
-                        .any(|lc| matches!(lc.command, CommandVariant::CodeSignature(_)))
                 {
-                    return true;
+                    collect_macho_features(&macho, &mut has_sig, &mut found_apis);
                 }
             }
-            false
         }
-        Err(_) => false,
+        Err(_) => {}
+    }
+
+    (has_sig, found_apis)
+}
+
+fn collect_macho_features(
+    macho: &MachO<'_>,
+    has_sig: &mut bool,
+    found_apis: &mut Vec<&'static str>,
+) {
+    if macho
+        .load_commands
+        .iter()
+        .any(|lc| matches!(lc.command, CommandVariant::CodeSignature(_)))
+    {
+        *has_sig = true;
+    }
+
+    let mut check_symbol = |sym: &str| {
+        let trimmed = sym.trim_start_matches('_');
+        for &(api, desc) in SENSITIVE_MACOS_APIS {
+            if trimmed == api && !found_apis.contains(&desc) {
+                found_apis.push(desc);
+            }
+        }
+    };
+
+    if let Ok(imports) = macho.imports() {
+        for imp in imports {
+            check_symbol(imp.name);
+        }
+    }
+
+    for (name, _) in macho.symbols().flatten() {
+        check_symbol(name);
     }
 }
 

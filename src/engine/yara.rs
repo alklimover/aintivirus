@@ -141,12 +141,16 @@ impl YaraEngine {
         Ok(rules.iter().count())
     }
 
-    /// Scan an in-memory byte slice safely (with bounded per-file timeout).
-    pub fn scan_bytes(&self, data: &[u8]) -> Vec<YaraMatch> {
+    /// Create a reusable per-thread `yara_x::Scanner` with bounded DoS timeout.
+    /// Reusing one scanner per worker thread eliminates Wasmtime allocation churn and slashes RAM.
+    pub fn new_scanner(&self) -> yara_x::Scanner<'_> {
         let mut scanner = yara_x::Scanner::new(&self.rules);
-        // Protect against pathological regex / backtracking DoS inside a hostile file
         scanner.set_timeout(std::time::Duration::from_secs(3));
+        scanner
+    }
 
+    /// Scan an in-memory byte slice using an already-initialized per-thread `Scanner`.
+    pub fn scan_bytes_with(scanner: &mut yara_x::Scanner<'_>, data: &[u8]) -> Vec<YaraMatch> {
         let Ok(results) = scanner.scan(data) else {
             return Vec::new();
         };
@@ -176,6 +180,12 @@ impl YaraEngine {
             });
         }
         matches
+    }
+
+    /// Convenience helper for one-off single-file scans.
+    pub fn scan_bytes(&self, data: &[u8]) -> Vec<YaraMatch> {
+        let mut scanner = self.new_scanner();
+        Self::scan_bytes_with(&mut scanner, data)
     }
 
     pub fn rule_count(&self) -> usize {

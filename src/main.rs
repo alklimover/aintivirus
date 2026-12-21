@@ -1,5 +1,6 @@
 //! `aintivirus` CLI and interactive TUI entry point.
 
+use aintivirus::bench;
 use aintivirus::config::{Config, PowerProfile};
 use aintivirus::engine::{ScanEngine, ScanEvent};
 use aintivirus::persistence;
@@ -76,6 +77,15 @@ enum Command {
     /// Show Mac security health score, posture (SIP/Gatekeeper/FileVault), DB & RAM footprint
     #[command(alias = "doctor")]
     Status,
+    /// Run reproducible TPR (detection), FPR (false-positive), speed & RAM benchmarks
+    Bench {
+        /// Clean macOS directory for false-positive & speed testing (defaults to /usr/bin)
+        #[arg(long, default_value = "/usr/bin")]
+        corpus: PathBuf,
+        /// Output benchmark report as JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -254,6 +264,9 @@ fn main() -> ExitCode {
                 if let Some(y) = report.yara_rules_updated {
                     println!("Updated community YARA-X rules: {y} rules validated & installed");
                 }
+                if let Some(w) = report.yara_warning {
+                    eprintln!("Note (YARA feed): {w}");
+                }
                 ExitCode::SUCCESS
             }
             Err(e) => {
@@ -356,6 +369,79 @@ fn main() -> ExitCode {
                 "  Hardening:      deny(unsafe_code) · overflow-checks · O_NOFOLLOW|O_NONBLOCK · ChaCha20-Poly1305 vault · rustls"
             );
             ExitCode::SUCCESS
+        }
+        Some(Command::Bench { corpus, json }) => {
+            let engine = match ScanEngine::load() {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("Engine error: {e}");
+                    return ExitCode::from(2);
+                }
+            };
+            match bench::run_benchmark(&engine, &config, &corpus) {
+                Ok(report) => {
+                    if json {
+                        if let Ok(out) = serde_json::to_string_pretty(&report) {
+                            println!("{out}");
+                        }
+                    } else {
+                        println!(
+                            "◆ aintivirus v{} — Reproducible Benchmark Report",
+                            env!("CARGO_PKG_VERSION")
+                        );
+                        println!(
+                            "\n1. Synthetic macOS Detection Suite (TPR): {}/{} ({:.0}%)",
+                            report.tpr_detected,
+                            report.tpr_total,
+                            (report.tpr_detected as f64 / report.tpr_total.max(1) as f64) * 100.0
+                        );
+                        for c in &report.tpr_cases {
+                            let mark = if c.detected { "✓" } else { "✗" };
+                            let rule = c.matched_rule.as_deref().unwrap_or("MISSED");
+                            println!("   {mark} {:<30} -> {rule}", c.name);
+                        }
+                        println!(
+                            "\n2. Clean Corpus Speed, RAM & False-Positive Test ({})",
+                            report.clean_corpus_path
+                        );
+                        println!(
+                            "   {:<18} {:>7} {:>8} {:>8} {:>6} {:>9} {:>10} {:>8}",
+                            "Profile",
+                            "Threads",
+                            "Scanned",
+                            "Cached",
+                            "FPs",
+                            "Time(ms)",
+                            "Files/s",
+                            "RSS(MB)"
+                        );
+                        for t in &report.timings {
+                            println!(
+                                "   {:<18} {:>7} {:>8} {:>8} {:>6} {:>9} {:>10.1} {:>8.1}",
+                                t.profile,
+                                t.threads,
+                                t.files_scanned,
+                                t.files_cached,
+                                t.false_positives,
+                                t.elapsed_ms,
+                                t.files_per_sec,
+                                t.rss_mb
+                            );
+                        }
+                        if !report.false_positive_files.is_empty() {
+                            println!("\n   Flagged files on clean corpus:");
+                            for f in &report.false_positive_files {
+                                println!("     ! {f}");
+                            }
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("Benchmark failed: {e}");
+                    ExitCode::from(2)
+                }
+            }
         }
     }
 }

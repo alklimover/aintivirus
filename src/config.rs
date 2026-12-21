@@ -42,13 +42,14 @@ impl PowerProfile {
         }
     }
 
-    /// Number of worker threads for this power profile, clamped cleanly for weak MacBooks.
+    /// Number of worker threads for this power profile, clamped cleanly for weak MacBooks
+    /// and minimal Wasmtime scanner RAM footprint.
     pub fn worker_threads(self) -> usize {
         let cpus = std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get);
         match self {
-            Self::Eco => (cpus / 4).clamp(1, 2),
-            Self::Balanced => (cpus / 2).clamp(1, 6),
-            Self::Turbo => cpus.saturating_sub(1).max(1),
+            Self::Eco => 1,
+            Self::Balanced => (cpus / 4).clamp(2, 4),
+            Self::Turbo => (cpus / 2).clamp(2, 8),
         }
     }
 }
@@ -73,8 +74,14 @@ pub struct Config {
     pub watch_paths: Vec<PathBuf>,
     /// Optional open-source MalwareBazaar SHA-256 feed URL.
     pub hash_feed_url: String,
-    /// Optional open-source YARA rules feed URL.
+    /// Optional open-source YARA rules feed URL (supports raw `.yar` or YARA Forge `.zip`).
     pub yara_feed_url: Option<String>,
+    /// Optional hex-encoded Ed25519 public key for verifying signed feed manifests.
+    pub feed_public_key_hex: Option<String>,
+    /// Watch macOS LaunchAgents/Daemons and shell profiles in Guard mode (BlockBlock-style).
+    pub watch_persistence: bool,
+    /// Inspect contents of `.zip` archives in memory (bounded anti-zip-bomb).
+    pub scan_archives: bool,
     /// Minimum heuristic score (0..=100) required to raise a heuristic finding.
     pub heuristic_threshold: u8,
 }
@@ -123,7 +130,13 @@ impl Default for Config {
             watch_paths,
             // abuse.ch MalwareBazaar recent SHA-256 text feed (free, open, no API key required)
             hash_feed_url: "https://bazaar.abuse.ch/export/txt/sha256/recent/".into(),
-            yara_feed_url: None,
+            yara_feed_url: Some(
+                "https://github.com/YARAHQ/yara-forge/releases/latest/download/yara-forge-rules-core.zip"
+                    .into(),
+            ),
+            feed_public_key_hex: None,
+            watch_persistence: true,
+            scan_archives: true,
             heuristic_threshold: 65,
         }
     }

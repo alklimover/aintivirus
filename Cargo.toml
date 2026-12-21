@@ -22,9 +22,11 @@ sha2 = "0.10"
 hex = "0.4"
 memmap2 = "0.9"
 plist = "1"
+zip = { version = "6", default-features = false, features = ["deflate"] }
 
-# Hardened quarantine crypto
+# Hardened quarantine & signed-update crypto
 chacha20poly1305 = "0.10"
+ed25519-dalek = { version = "2.2", features = ["rand_core"] }
 rand = "0.8"
 zeroize = { version = "1.8", features = ["derive"] }
 
