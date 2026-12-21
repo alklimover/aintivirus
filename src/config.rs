@@ -1,19 +1,22 @@
+use crate::i18n::Language;
+use crate::platform;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 /// Resource & power profile controlling CPU cores, QoS, and disk I/O throttling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum PowerProfile {
-    /// Default: runs on macOS Efficiency cores (`QOS_CLASS_BACKGROUND`), disk I/O throttled, 1–2 threads.
+    /// Default: runs on macOS Efficiency cores (`QOS_CLASS_BACKGROUND`), disk I/O throttled, 1 worker.
     #[default]
     Eco,
-    /// Half of available logical cores, `QOS_CLASS_UTILITY`, gentle I/O throttle.
+    /// 2–4 cores, `QOS_CLASS_UTILITY`, gentle I/O throttle.
     Balanced,
-    /// Maximum speed when you want an urgent deep scan.
+    /// Up to 8 cores for fast deep scans.
     Turbo,
 }
 
@@ -54,36 +57,60 @@ impl PowerProfile {
     }
 }
 
+/// Content-pinned SHA-256 allowlist entry (tampering immediately re-triggers detection).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrustedHash {
+    pub sha256: String,
+    pub label: String,
+    pub added_at: String,
+}
+
 /// User configuration stored at `~/.config/aintivirus/config.toml`.
 /// Works out of the box with zero configuration required.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    /// Interface language (`ru` or `en`).
+    pub language: Language,
+    /// Whether the interactive first-run setup wizard has been completed.
+    pub onboarding_done: bool,
     pub power_profile: PowerProfile,
     /// TUI color theme (`tokyo-night`, `catppuccin`, `nord`, `rose-pine`).
     pub theme: String,
+    /// Automatically enable real-time FSEvents Guard on TUI launch.
+    pub auto_start_guard: bool,
+    /// Filter YARA Forge downloads to macOS/Unix/Script/Generic rules to keep RAM ultra-low.
+    pub yara_macos_only: bool,
     /// Maximum file size scanned in megabytes (prevents OOM & disk thrashing on huge media/VMs).
     pub max_file_size_mb: u64,
-    /// Skip files already verified clean if `(dev, ino, mtime, size)` has not changed.
+    /// Skip files already verified clean if `(dev, ino, mtime, ctime, size)` has not changed.
     pub use_scan_cache: bool,
     /// Directories excluded from recursive scans.
     pub exclude_dirs: Vec<String>,
-    /// File extensions skipped for speed (large media / immutable archives).
+    /// File extensions skipped for speed (peeked for Mach-O/ZIP/`#!` magic before skipping).
     pub skip_extensions: Vec<String>,
     /// Directories monitored when Watch Mode (Guard) is enabled.
     pub watch_paths: Vec<PathBuf>,
-    /// Optional open-source MalwareBazaar SHA-256 feed URL.
+    /// Open-source SHA-256 hash feed URL (or signed manifest URL when `feed_public_key_hex` is set).
     pub hash_feed_url: String,
     /// Optional open-source YARA rules feed URL (supports raw `.yar` or YARA Forge `.zip`).
     pub yara_feed_url: Option<String>,
-    /// Optional hex-encoded Ed25519 public key for verifying signed feed manifests.
+    /// Optional hex-encoded Ed25519 public key — when set, `update` enforces fail-closed
+    /// signed manifest + SHA-256 verification.
     pub feed_public_key_hex: Option<String>,
+    /// Optional VirusTotal API key for on-demand zero-upload SHA-256 lookup (`v` key).
+    /// Also reads `VT_API_KEY` environment variable if unset here.
+    pub virustotal_api_key: Option<String>,
     /// Watch macOS LaunchAgents/Daemons and shell profiles in Guard mode (BlockBlock-style).
     pub watch_persistence: bool,
     /// Inspect contents of `.zip` archives in memory (bounded anti-zip-bomb).
     pub scan_archives: bool,
     /// Minimum heuristic score (0..=100) required to raise a heuristic finding.
     pub heuristic_threshold: u8,
+    /// Content-pinned SHA-256 allowlist (safest way to silence verified false positives).
+    pub trusted_hashes: Vec<TrustedHash>,
+    /// Exact-path exclusions (optional).
+    pub trusted_paths: Vec<PathBuf>,
 }
 
 impl Default for Config {
@@ -95,8 +122,12 @@ impl Default for Config {
         }
 
         Self {
+            language: Language::Ru,
+            onboarding_done: false,
             power_profile: PowerProfile::Eco,
             theme: "tokyo-night".into(),
+            auto_start_guard: false,
+            yara_macos_only: true,
             max_file_size_mb: 50,
             use_scan_cache: true,
             exclude_dirs: vec![
@@ -135,26 +166,52 @@ impl Default for Config {
                     .into(),
             ),
             feed_public_key_hex: None,
+            virustotal_api_key: None,
             watch_persistence: true,
             scan_archives: true,
             heuristic_threshold: 65,
+            trusted_hashes: Vec::new(),
+            trusted_paths: Vec::new(),
         }
     }
 }
 
 impl Config {
     pub fn max_file_size_bytes(&self) -> u64 {
-        // Hard safety ceiling at 256 MB even if user misconfigures
         self.max_file_size_mb
             .clamp(1, 256)
             .saturating_mul(1024 * 1024)
     }
 
+    pub fn is_hash_trusted(&self, sha256_hex: &str) -> bool {
+        self.trusted_hashes
+            .iter()
+            .any(|t| t.sha256.eq_ignore_ascii_case(sha256_hex))
+    }
+
+    pub fn is_path_trusted(&self, path: &Path) -> bool {
+        self.trusted_paths.iter().any(|p| p == path)
+    }
+
+    pub fn trust_hash(&mut self, sha256: &str, label: String) -> bool {
+        if self.is_hash_trusted(sha256) {
+            return false;
+        }
+        self.trusted_hashes.push(TrustedHash {
+            sha256: sha256.to_ascii_lowercase(),
+            label,
+            added_at: chrono::Utc::now().to_rfc3339(),
+        });
+        true
+    }
+
+    /// Resolve the user's real home directory without ever falling back to untrusted CWD `.`.
+    fn safe_home_dir() -> PathBuf {
+        dirs::home_dir().unwrap_or_else(|| PathBuf::from("/var/empty"))
+    }
+
     pub fn config_dir() -> PathBuf {
-        dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".config")
-            .join("aintivirus")
+        Self::safe_home_dir().join(".config").join("aintivirus")
     }
 
     pub fn config_path() -> PathBuf {
@@ -162,18 +219,14 @@ impl Config {
     }
 
     pub fn data_dir() -> PathBuf {
-        dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
+        Self::safe_home_dir()
             .join(".local")
             .join("share")
             .join("aintivirus")
     }
 
     pub fn cache_dir() -> PathBuf {
-        dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".cache")
-            .join("aintivirus")
+        Self::safe_home_dir().join(".cache").join("aintivirus")
     }
 
     pub fn quarantine_dir() -> PathBuf {
@@ -188,23 +241,25 @@ impl Config {
         Self::data_dir().join("rules")
     }
 
-    /// Load config from `~/.config/aintivirus/config.toml`, falling back cleanly to defaults.
+    /// Load config defensively via `O_NOFOLLOW` + 1 MB cap, falling back cleanly to defaults.
     pub fn load() -> Self {
         let path = Self::config_path();
-        let Ok(content) = fs::read_to_string(&path) else {
+        let Ok(Some(snap)) = platform::read_regular_file_bounded(&path, 1024 * 1024) else {
+            return Self::default();
+        };
+        let Ok(content) = String::from_utf8(snap.bytes) else {
             return Self::default();
         };
         toml::from_str(&content).unwrap_or_default()
     }
 
-    /// Atomically persist config with restricted `0600` permissions.
+    /// Atomically persist config with restricted `0600` permissions (zero `0644` window).
     pub fn save(&self) -> std::io::Result<()> {
         let dir = Self::config_dir();
         ensure_private_dir(&dir)?;
         let path = Self::config_path();
-        let tmp_path = dir.join(".config.toml.tmp");
         let serialized = toml::to_string_pretty(self).map_err(std::io::Error::other)?;
-        atomic_write_private(&tmp_path, &path, serialized.as_bytes())
+        atomic_write_private(&path, serialized.as_bytes())
     }
 
     /// Recommended quick-scan targets on macOS.
@@ -233,25 +288,66 @@ impl Config {
     }
 }
 
-/// Create a directory and enforce `0700` owner-only permissions.
+/// Create a directory, refuse symlinks, and enforce `0700` owner-only permissions.
 pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(dir)?;
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "private directory path is a symlink or non-directory",
+            ));
+        }
+    } else {
+        fs::create_dir_all(dir)?;
+    }
+    let meta = fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing to chmod symlinked private directory",
+        ));
+    }
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     Ok(())
 }
 
-/// Write bytes atomically via temp file + fsync + rename, with `0600` permissions.
-pub fn atomic_write_private(tmp: &Path, dst: &Path, data: &[u8]) -> std::io::Result<()> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(tmp)?;
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    file.write_all(data)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(tmp, dst)?;
+/// Atomically write bytes to `dst` using a randomized `OsRng` temp file created with
+/// `create_new(true) | O_NOFOLLOW | mode(0o600)` (zero `0644` window, no static temp races).
+pub fn atomic_write_private(dst: &Path, data: &[u8]) -> std::io::Result<()> {
+    let parent = dst.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "destination has no parent",
+        )
+    })?;
+    ensure_private_dir(parent)?;
+
+    let mut rand_suffix = [0u8; 8];
+    rand::rngs::OsRng.fill_bytes(&mut rand_suffix);
+    let tmp_name = format!(".aintivirus.{}.tmp", hex::encode(rand_suffix));
+    let tmp = parent.join(tmp_name);
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    if let Err(e) = fs::rename(&tmp, dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -267,6 +363,7 @@ mod tests {
         let parsed: Config = toml::from_str(&raw).expect("deserialize");
         assert_eq!(parsed.power_profile, PowerProfile::Eco);
         assert_eq!(parsed.max_file_size_mb, 50);
+        assert!(parsed.yara_macos_only);
     }
 
     #[test]
@@ -274,7 +371,6 @@ mod tests {
         assert_eq!(PowerProfile::Eco.next(), PowerProfile::Balanced);
         assert_eq!(PowerProfile::Balanced.next(), PowerProfile::Turbo);
         assert_eq!(PowerProfile::Turbo.next(), PowerProfile::Eco);
-        assert!(PowerProfile::Eco.worker_threads() >= 1);
-        assert!(PowerProfile::Eco.worker_threads() <= 2);
+        assert_eq!(PowerProfile::Eco.worker_threads(), 1);
     }
 }

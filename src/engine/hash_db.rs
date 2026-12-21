@@ -1,11 +1,11 @@
-//! Memory-mapped sorted SHA-256 hash database.
+//! Sorted SHA-256 malware hash database (100% safe owned memory, zero `unsafe`).
 //!
 //! Stores sorted 32-byte SHA-256 digests in a compact binary file with a 32-byte header.
-//! Lookup is O(log N) binary search over a read-only `mmap`, consuming near-zero heap RAM.
+//! 68,500+ hashes take only ~2.1 MB in memory with O(log N) microsecond binary search
+//! and zero `SIGBUS` / `mmap` aliasing hazards if an external process mutates disk files.
 
 use crate::config::{atomic_write_private, ensure_private_dir};
-use memmap2::Mmap;
-use std::fs::File;
+use crate::platform;
 use std::io;
 use std::path::Path;
 
@@ -13,6 +13,7 @@ const MAGIC: &[u8; 8] = b"AINTIHDB";
 const FORMAT_VERSION: u32 = 1;
 const HEADER_LEN: usize = 32;
 const DIGEST_LEN: usize = 32;
+const MAX_HDB_BYTES: u64 = 64 * 1024 * 1024; // 64 MB ceiling (~2M SHA-256 digests)
 
 /// Standard EICAR test file SHA-256 (always recognized even offline before first update).
 const BUILTIN_EICAR_SHA256: [u8; 32] = [
@@ -21,7 +22,7 @@ const BUILTIN_EICAR_SHA256: [u8; 32] = [
 ];
 
 pub struct HashDb {
-    mmap: Option<Mmap>,
+    digests: Vec<u8>,
     count: usize,
     updated_at: i64,
     fingerprint: [u8; 8],
@@ -40,38 +41,37 @@ impl HashDb {
     /// Empty in-memory DB with built-in EICAR test digest only.
     pub fn empty() -> Self {
         Self {
-            mmap: None,
+            digests: Vec::new(),
             count: 0,
             updated_at: 0,
             fingerprint: [0u8; 8],
         }
     }
 
-    /// Open an existing binary hash index via read-only `mmap`.
-    #[allow(unsafe_code)]
+    /// Open an existing binary hash index defensively (`O_NOFOLLOW | O_NONBLOCK`, bounded read).
     pub fn open(path: &Path) -> io::Result<Self> {
-        let file = File::open(path)?;
-        let meta = file.metadata()?;
-        let len = usize::try_from(meta.len()).unwrap_or(0);
-        if len < HEADER_LEN {
+        let Some(snap) = platform::read_regular_file_bounded(path, MAX_HDB_BYTES)? else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "hash database is not a regular file or exceeds size cap",
+            ));
+        };
+        let raw = snap.bytes;
+        if raw.len() < HEADER_LEN {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "hash database header truncated",
             ));
         }
 
-        // SAFETY: We open a local database file owned by the user in our private `0700` data dir.
-        // Updates replace the file atomically via `rename()`, never mutating an existing inode in place.
-        let mmap = unsafe { Mmap::map(&file)? };
-
-        if &mmap[0..8] != MAGIC {
+        if &raw[0..8] != MAGIC {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid hash database magic",
             ));
         }
 
-        let version = u32::from_le_bytes([mmap[8], mmap[9], mmap[10], mmap[11]]);
+        let version = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
         if version != FORMAT_VERSION {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -80,7 +80,7 @@ impl HashDb {
         }
 
         let count_u64 = u64::from_le_bytes([
-            mmap[16], mmap[17], mmap[18], mmap[19], mmap[20], mmap[21], mmap[22], mmap[23],
+            raw[16], raw[17], raw[18], raw[19], raw[20], raw[21], raw[22], raw[23],
         ]);
         let count = usize::try_from(count_u64).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidData, "hash database count overflow")
@@ -94,7 +94,7 @@ impl HashDb {
                 io::Error::new(io::ErrorKind::InvalidData, "hash database length overflow")
             })?;
 
-        if mmap.len() != expected_len {
+        if raw.len() != expected_len {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "hash database size mismatch",
@@ -102,15 +102,17 @@ impl HashDb {
         }
 
         let updated_at = i64::from_le_bytes([
-            mmap[24], mmap[25], mmap[26], mmap[27], mmap[28], mmap[29], mmap[30], mmap[31],
+            raw[24], raw[25], raw[26], raw[27], raw[28], raw[29], raw[30], raw[31],
         ]);
 
         let mut fingerprint = [0u8; 8];
         fingerprint[0..4].copy_from_slice(&count_u64.to_le_bytes()[0..4]);
         fingerprint[4..8].copy_from_slice(&updated_at.to_le_bytes()[0..4]);
 
+        let digests = raw[HEADER_LEN..].to_vec();
+
         Ok(Self {
-            mmap: Some(mmap),
+            digests,
             count,
             updated_at,
             fingerprint,
@@ -127,14 +129,15 @@ impl HashDb {
         if *sha256 == BUILTIN_EICAR_SHA256 {
             return Some("EICAR.Standard.Test.Hash");
         }
-        let mmap = self.mmap.as_ref()?;
-        let body = &mmap[HEADER_LEN..];
+        if self.count == 0 {
+            return None;
+        }
         let mut lo = 0usize;
         let mut hi = self.count;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let offset = mid * DIGEST_LEN;
-            let entry = &body[offset..offset + DIGEST_LEN];
+            let entry = &self.digests[offset..offset + DIGEST_LEN];
             match entry.cmp(sha256.as_slice()) {
                 std::cmp::Ordering::Equal => return Some("MalwareBazaar.SHA256.Match"),
                 std::cmp::Ordering::Less => lo = mid + 1,
@@ -145,7 +148,7 @@ impl HashDb {
     }
 
     pub fn count(&self) -> usize {
-        self.count + 1 // +1 for built-in EICAR signature
+        self.count + 1
     }
 
     pub fn updated_at(&self) -> i64 {
@@ -156,8 +159,8 @@ impl HashDb {
         self.fingerprint
     }
 
-    /// Parse newline-delimited hex SHA-256 feeds (ignoring `#` comments), sort, deduplicate,
-    /// and atomically write a binary `mmap`-ready index.
+    /// Parse newline-delimited hex SHA-256 feeds, sort, deduplicate, reject empty feeds
+    /// (prevents feed-zeroing downgrade attacks), and atomically write the binary index.
     pub fn build_from_hex_text(raw_text: &str, dest_path: &Path) -> io::Result<usize> {
         let mut digests: Vec<[u8; 32]> = Vec::new();
         for line in raw_text.lines() {
@@ -165,7 +168,6 @@ impl HashDb {
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 continue;
             }
-            // Take first whitespace/comma token if line contains CSV metadata
             let token = trimmed
                 .split([',', ' ', '\t'])
                 .next()
@@ -182,6 +184,13 @@ impl HashDb {
         digests.sort_unstable();
         digests.dedup();
 
+        if digests.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "feed contained zero valid SHA-256 hashes (refusing to overwrite DB)",
+            ));
+        }
+
         let count = digests.len();
         let updated_at = chrono::Utc::now().timestamp();
         let mut out = Vec::with_capacity(HEADER_LEN + count * DIGEST_LEN);
@@ -197,8 +206,7 @@ impl HashDb {
         if let Some(parent) = dest_path.parent() {
             ensure_private_dir(parent)?;
         }
-        let tmp = dest_path.with_extension("hdb.tmp");
-        atomic_write_private(&tmp, dest_path, &out)?;
+        atomic_write_private(dest_path, &out)?;
         Ok(count)
     }
 }
@@ -219,9 +227,11 @@ mod tests {
     }
 
     #[test]
-    fn builds_and_queries_mmap_index() {
+    fn builds_and_queries_owned_index_and_rejects_empty() {
         let dir = tempdir().expect("dir");
         let db_path = dir.path().join("hashes.hdb");
+
+        assert!(HashDb::build_from_hex_text("# empty\n", &db_path).is_err());
 
         let h1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let h2 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";

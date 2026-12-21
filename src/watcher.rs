@@ -1,12 +1,17 @@
 //! Ultra-lightweight macOS FSEvents Watch Mode (Guard).
 //!
-//! Uses `notify` with debouncing and Eco-mode E-core thread QoS.
-//! Monitors both user download folders (`~/Downloads`, `~/Desktop`) and macOS persistence
-//! targets (`LaunchAgents`, `LaunchDaemons`, shell profiles) in BlockBlock style.
+//! Hardening & ergonomics:
+//! - Runs on macOS E-cores (`QOS_CLASS_BACKGROUND` + `IOPOL_THROTTLE`).
+//! - Monitors user downloads (`~/Downloads`, `~/Desktop`) AND macOS persistence targets
+//!   (`LaunchAgents`, `LaunchDaemons`, `.zshrc`/`.zshenv`/`.bashrc`/`.profile`).
+//! - Anti-debounce-starvation: tracks `(first_seen, last_seen)` and forces scanning within 3s
+//!   even if malware repeatedly touches a file every <450ms.
+//! - Bounded `sync_channel` & `pending` map (4,096 max) prevent file-flood RAM exhaustion.
+//! - Reads live shared `Arc<RwLock<Config>>` so TUI allowlist/settings apply immediately.
 
 use crate::config::{Config, PowerProfile};
 use crate::engine::{DetectionLayer, ScanEngine, Severity, ThreatFinding};
-use crate::persistence;
+use crate::persistence::{self, SHELL_PROFILES};
 use crate::platform;
 use chrono::{DateTime, Utc};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -14,9 +19,13 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+const MAX_PENDING_PATHS: usize = 4096;
+const DEBOUNCE_QUIET: Duration = Duration::from_millis(450);
+const DEBOUNCE_MAX_WAIT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone)]
 pub enum WatchEvent {
@@ -50,10 +59,10 @@ impl Drop for GuardHandle {
     }
 }
 
-/// Start background FSEvents Guard on `config.watch_paths` (+ optional persistence dirs).
+/// Start background FSEvents Guard with live shared `Config`.
 pub fn start_guard(
     engine: Arc<ScanEngine>,
-    config: Config,
+    shared_config: Arc<RwLock<Config>>,
     tx: mpsc::Sender<WatchEvent>,
 ) -> GuardHandle {
     let stop = Arc::new(AtomicBool::new(false));
@@ -64,10 +73,12 @@ pub fn start_guard(
         .spawn(move || {
             platform::apply_worker_thread_profile(PowerProfile::Eco);
 
-            let (fs_tx, fs_rx) = mpsc::channel::<notify::Result<Event>>();
+            let initial_cfg = shared_config.read().map(|g| g.clone()).unwrap_or_default();
+
+            let (fs_tx, fs_rx) = mpsc::sync_channel::<notify::Result<Event>>(4096);
             let mut watcher = match RecommendedWatcher::new(
                 move |res| {
-                    let _ = fs_tx.send(res);
+                    let _ = fs_tx.try_send(res);
                 },
                 notify::Config::default(),
             ) {
@@ -80,15 +91,14 @@ pub fn start_guard(
             };
 
             let mut active_paths = Vec::new();
-            for p in &config.watch_paths {
+            for p in &initial_cfg.watch_paths {
                 if p.exists() && watcher.watch(p, RecursiveMode::Recursive).is_ok() {
                     active_paths.push(p.clone());
                 }
             }
 
-            // BlockBlock-style real-time persistence monitoring
             let mut persistence_dirs = Vec::new();
-            if config.watch_persistence {
+            if initial_cfg.watch_persistence {
                 if let Some(home) = dirs::home_dir() {
                     let user_la = home.join("Library/LaunchAgents");
                     if user_la.exists()
@@ -97,7 +107,6 @@ pub fn start_guard(
                         persistence_dirs.push(user_la.clone());
                         active_paths.push(user_la);
                     }
-                    // Watch home non-recursively strictly for shell profile edits (.zshrc, .bashrc, etc.)
                     let _ = watcher.watch(&home, RecursiveMode::NonRecursive);
                 }
                 for sys in ["/Library/LaunchAgents", "/Library/LaunchDaemons"] {
@@ -111,16 +120,25 @@ pub fn start_guard(
 
             let _ = tx.send(WatchEvent::Started(active_paths));
 
-            let mut pending: HashMap<PathBuf, Instant> = HashMap::new();
-            let debounce = Duration::from_millis(450);
+            // Map path -> (first_seen, last_seen) to prevent debounce-starvation evasion
+            let mut pending: HashMap<PathBuf, (Instant, Instant)> = HashMap::new();
 
             while !stop_bg.load(Ordering::Relaxed) {
                 match fs_rx.recv_timeout(Duration::from_millis(200)) {
                     Ok(Ok(event)) => {
                         if matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_)) {
+                            let now = Instant::now();
                             for p in event.paths {
-                                if is_relevant_event(&p, &config.watch_paths, &persistence_dirs) {
-                                    pending.insert(p, Instant::now());
+                                if is_relevant_event(
+                                    &p,
+                                    &initial_cfg.watch_paths,
+                                    &persistence_dirs,
+                                ) {
+                                    if let Some(entry) = pending.get_mut(&p) {
+                                        entry.1 = now;
+                                    } else if pending.len() < MAX_PENDING_PATHS {
+                                        pending.insert(p, (now, now));
+                                    }
                                 }
                             }
                         }
@@ -135,9 +153,20 @@ pub fn start_guard(
                 let now = Instant::now();
                 let ready: Vec<PathBuf> = pending
                     .iter()
-                    .filter(|(_, t)| now.duration_since(**t) >= debounce)
+                    .filter(|(_, (first, last))| {
+                        now.duration_since(*last) >= DEBOUNCE_QUIET
+                            || now.duration_since(*first) >= DEBOUNCE_MAX_WAIT
+                    })
                     .map(|(p, _)| p.clone())
                     .collect();
+
+                if ready.is_empty() {
+                    continue;
+                }
+
+                let live_cfg = shared_config
+                    .read()
+                    .map_or_else(|_| initial_cfg.clone(), |g| g.clone());
 
                 for path in ready {
                     pending.remove(&path);
@@ -145,7 +174,10 @@ pub fn start_guard(
                         break;
                     }
 
-                    // Check persistence rules first for plist / shell profile writes
+                    if live_cfg.is_path_trusted(&path) {
+                        continue;
+                    }
+
                     if is_persistence_target(&path)
                         && let Some(item) = persistence::inspect_single_persistence_file(&path)
                         && let Some(sev) = item.severity
@@ -154,6 +186,9 @@ pub fn start_guard(
                             .ok()
                             .flatten()
                             .map_or_else(String::new, |s| hex::encode(Sha256::digest(&s.bytes)));
+                        if !sha.is_empty() && live_cfg.is_hash_trusted(&sha) {
+                            continue;
+                        }
                         let _ = tx.send(WatchEvent::Threat(ThreatFinding {
                             path: path.clone(),
                             sha256: sha,
@@ -161,6 +196,7 @@ pub fn start_guard(
                             layer: DetectionLayer::Persistence,
                             rule_name: format!("MacOS.Persistence.{}", item.label),
                             description: item.findings.join("; "),
+                            description_ru: None,
                             score: match sev {
                                 Severity::Critical => 95,
                                 Severity::High => 85,
@@ -172,7 +208,7 @@ pub fn start_guard(
                         continue;
                     }
 
-                    if let Some(finding) = engine.scan_single_file(&path, &config) {
+                    if let Some(finding) = engine.scan_single_file(&path, &live_cfg) {
                         let _ = tx.send(WatchEvent::Threat(finding));
                     } else if path.is_file() {
                         let _ = tx.send(WatchEvent::CleanFile {
@@ -202,7 +238,7 @@ fn is_shell_profile_name(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    matches!(name, ".zshrc" | ".zprofile" | ".bashrc" | ".bash_profile")
+    SHELL_PROFILES.contains(&name)
 }
 
 fn is_relevant_event(path: &Path, watch_paths: &[PathBuf], persistence_dirs: &[PathBuf]) -> bool {

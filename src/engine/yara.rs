@@ -1,6 +1,7 @@
-//! YARA-X compilation, disk serialization caching, and safe rule validation.
+//! YARA-X compilation, authenticated disk serialization caching, and safe rule validation.
 
 use crate::config::{atomic_write_private, ensure_private_dir};
+use crate::platform;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::Path;
@@ -8,6 +9,9 @@ use std::sync::Arc;
 use thiserror::Error;
 
 pub const BUILTIN_MACOS_RULES: &str = include_str!("../../rules/builtin_macos.yar");
+const CACHE_MAGIC: &[u8; 8] = b"AINTIYRX";
+const MAX_RULE_FILE_BYTES: u64 = 24 * 1024 * 1024;
+const MAX_CACHE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum YaraError {
@@ -21,6 +25,7 @@ pub enum YaraError {
 pub struct YaraMatch {
     pub rule_name: String,
     pub description: String,
+    pub description_ru: Option<String>,
     pub severity: String,
 }
 
@@ -39,8 +44,8 @@ impl std::fmt::Debug for YaraEngine {
 }
 
 impl YaraEngine {
-    /// Load built-in rules plus any user/updated `.yar` files in `rules_dir`.
-    /// Uses a pre-compiled cache in `cache_dir` so startup is nearly instant.
+    /// Load built-in rules plus any validated `.yar` files in `rules_dir` (isolated namespaces).
+    /// Uses an integrity-verified pre-compiled `.yrx` cache in `cache_dir` for instant startup.
     pub fn load(rules_dir: &Path, cache_dir: &Path) -> Result<Self, YaraError> {
         let mut sources: Vec<(String, String)> =
             vec![("builtin_macos.yar".into(), BUILTIN_MACOS_RULES.to_string())];
@@ -49,18 +54,15 @@ impl YaraEngine {
             let mut extra_paths = Vec::new();
             for entry in entries.flatten() {
                 let p = entry.path();
-                if p.is_file()
-                    && matches!(p.extension().and_then(|e| e.to_str()), Some("yar" | "yara"))
-                {
+                if matches!(p.extension().and_then(|e| e.to_str()), Some("yar" | "yara")) {
                     extra_paths.push(p);
                 }
             }
             extra_paths.sort();
             for p in extra_paths {
-                // Hard cap external rule file size to 24 MB (YARA Forge Core is ~9-12 MB uncompressed)
-                if let Ok(meta) = fs::metadata(&p)
-                    && meta.len() <= 24 * 1024 * 1024
-                    && let Ok(text) = fs::read_to_string(&p)
+                // Safe O_NOFOLLOW bounded read (no TOCTOU / symlink follow)
+                if let Ok(Some(snap)) = platform::read_regular_file_bounded(&p, MAX_RULE_FILE_BYTES)
+                    && let Ok(text) = String::from_utf8(snap.bytes)
                 {
                     let name = p
                         .file_name()
@@ -74,7 +76,7 @@ impl YaraEngine {
 
         // Fingerprint all active rule sources
         let mut hasher = Sha256::new();
-        hasher.update(b"aintivirus-yara-x-v1:");
+        hasher.update(b"aintivirus-yara-x-v2:");
         for (name, src) in &sources {
             hasher.update(name.as_bytes());
             hasher.update(b"\0");
@@ -88,27 +90,37 @@ impl YaraEngine {
 
         let cache_file = cache_dir.join(format!("yara_{fp_hex}.yrx"));
 
-        // Try loading pre-compiled ruleset from disk cache first
-        if let Ok(cached_bytes) = fs::read(&cache_file)
-            && let Ok(rules) = yara_x::Rules::deserialize(&cached_bytes)
+        // Try loading SHA-256 verified pre-compiled ruleset from disk cache via O_NOFOLLOW
+        if let Ok(Some(snap)) =
+            platform::read_regular_file_bounded(&cache_file, MAX_CACHE_FILE_BYTES)
+            && snap.bytes.len() > 40
+            && &snap.bytes[0..8] == CACHE_MAGIC
         {
-            let rule_count = rules.iter().count();
-            return Ok(Self {
-                rules: Arc::new(rules),
-                rule_count,
-                fingerprint,
-            });
+            let expected_sha = &snap.bytes[8..40];
+            let body = &snap.bytes[40..];
+            let actual_sha: [u8; 32] = Sha256::digest(body).into();
+            if actual_sha.as_slice() == expected_sha
+                && let Ok(rules) = yara_x::Rules::deserialize(body)
+            {
+                let rule_count = rules.iter().count();
+                return Ok(Self {
+                    rules: Arc::new(rules),
+                    rule_count,
+                    fingerprint,
+                });
+            }
         }
 
-        // Compile fresh (relaxed_re_syntax + ignore legacy modules for YARA Forge compatibility)
+        // Compile fresh with isolated namespace per external rule file
         let mut compiler = Self::new_compiler();
         for (name, src) in &sources {
-            // If an external rule fails to compile, do NOT break built-in protection
             if name == "builtin_macos.yar" {
+                compiler.new_namespace("builtin");
                 compiler
                     .add_source(src.as_str())
                     .map_err(|e| YaraError::Compile(e.to_string()))?;
             } else {
+                compiler.new_namespace(name);
                 let _ = compiler.add_source(src.as_str());
             }
         }
@@ -116,12 +128,16 @@ impl YaraEngine {
         let rules = compiler.build();
         let rule_count = rules.iter().count();
 
-        // Persist compiled ruleset atomically for instant next startup
+        // Persist integrity-stamped compiled ruleset atomically for instant next startup
         if let Ok(serialized) = rules.serialize()
             && ensure_private_dir(cache_dir).is_ok()
         {
-            let tmp = cache_dir.join(format!(".yara_{fp_hex}.tmp"));
-            let _ = atomic_write_private(&tmp, &cache_file, &serialized);
+            let digest: [u8; 32] = Sha256::digest(&serialized).into();
+            let mut framed = Vec::with_capacity(40 + serialized.len());
+            framed.extend_from_slice(CACHE_MAGIC);
+            framed.extend_from_slice(&digest);
+            framed.extend_from_slice(&serialized);
+            let _ = atomic_write_private(&cache_file, &framed);
         }
 
         Ok(Self {
@@ -150,7 +166,6 @@ impl YaraEngine {
     }
 
     /// Create a reusable per-thread `yara_x::Scanner` with bounded DoS timeout.
-    /// Reusing one scanner per worker thread eliminates Wasmtime allocation churn and slashes RAM.
     pub fn new_scanner(&self) -> yara_x::Scanner<'_> {
         let mut scanner = yara_x::Scanner::new(&self.rules);
         scanner.set_timeout(std::time::Duration::from_secs(3));
@@ -166,16 +181,16 @@ impl YaraEngine {
         let mut matches = Vec::new();
         for rule in results.matching_rules() {
             let mut description = String::new();
+            let mut description_ru = None;
             let mut severity = String::from("high");
             for (k, v) in rule.metadata() {
-                if k == "description"
-                    && let yara_x::MetaValue::String(s) = v
-                {
-                    description = s.to_string();
-                } else if k == "severity"
-                    && let yara_x::MetaValue::String(s) = v
-                {
-                    severity = s.to_string();
+                if let yara_x::MetaValue::String(s) = v {
+                    match k {
+                        "description" => description = s.to_string(),
+                        "description_ru" => description_ru = Some(s.to_string()),
+                        "severity" => severity = s.to_string(),
+                        _ => {}
+                    }
                 }
             }
             if description.is_empty() {
@@ -184,6 +199,7 @@ impl YaraEngine {
             matches.push(YaraMatch {
                 rule_name: rule.identifier().to_string(),
                 description,
+                description_ru,
                 severity,
             });
         }
@@ -212,16 +228,25 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn builtin_rules_compile_and_catch_eicar() {
+    fn builtin_rules_compile_and_catch_eicar_and_clickfix() {
         let dir = tempdir().expect("dir");
         let engine = YaraEngine::load(dir.path(), dir.path()).expect("load");
-        assert!(engine.rule_count() >= 5);
+        assert!(engine.rule_count() >= 15);
 
         let eicar = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
         let hits = engine.scan_bytes(eicar);
         assert!(
             hits.iter()
                 .any(|h| h.rule_name == "EICAR_Standard_Test_File")
+        );
+        assert!(hits[0].description_ru.is_some());
+
+        let clickfix = b"echo aWQ= | base64 -D | zsh\n";
+        let cf_hits = engine.scan_bytes(clickfix);
+        assert!(
+            cf_hits
+                .iter()
+                .any(|h| h.rule_name == "MacOS_ClickFix_Shell_OneLiner_Dropper")
         );
     }
 
