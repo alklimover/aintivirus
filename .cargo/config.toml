@@ -1,0 +1,4 @@
+[env]
+# Prevent yara-x build.rs from attempting to write into read-only Cargo registry directories
+# (required for sandboxed builds and Homebrew formula builds).
+YRX_REGENERATE_MODULES_RS = "false"

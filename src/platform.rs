@@ -103,6 +103,22 @@ pub fn has_bidi_override(input: &str) -> bool {
     })
 }
 
+/// Detect invisible Unicode Tag block characters (`U+E0000..=U+E007F`), used in ASCII-smuggling
+/// LLM prompt-injection attacks inside Markdown/agent rules files.
+pub fn count_unicode_tag_chars(input: &str) -> usize {
+    input
+        .chars()
+        .filter(|&ch| (0xE0000..=0xE007F).contains(&(ch as u32)))
+        .count()
+}
+
+/// Return the current effective UNIX user ID (`geteuid`).
+#[allow(unsafe_code)]
+pub fn current_uid() -> u32 {
+    // SAFETY: `libc::geteuid` is always safe and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
 /// Peek up to 8 leading magic bytes from a regular file safely without following symlinks.
 pub fn peek_file_magic(path: &Path) -> Option<[u8; 8]> {
     let mut file = OpenOptions::new()

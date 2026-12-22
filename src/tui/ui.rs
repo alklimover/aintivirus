@@ -896,13 +896,13 @@ fn render_guard(frame: &mut Frame, app: &mut App, area: Rect) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(5),
+            Constraint::Length(7),
             Constraint::Length(1),
             Constraint::Min(6),
         ])
         .split(area);
 
-    let status_text = if app.guard_active {
+    let mut status_text = if app.guard_active {
         let watched: Vec<String> = app
             .guard_paths
             .iter()
@@ -936,6 +936,83 @@ fn render_guard(frame: &mut Frame, app: &mut App, area: Rect) {
             )),
         ]
     };
+
+    // 24/7 macOS launchd Background Daemon row (works even after closing terminal!)
+    let (daemon_badge, daemon_color, daemon_hint) = if app.daemon_busy {
+        (
+            format!("{} launchd ", spinner(app)),
+            t.warning,
+            if tr.is_ru() {
+                "Применяю настройки фоновой службы..."
+            } else {
+                "Updating macOS launchd background service..."
+            },
+        )
+    } else if let Some(ref st) = app.daemon_status {
+        if st.running {
+            (
+                if tr.is_ru() {
+                    format!("● 24/7 ФОН ВКЛ (PID {}) ", st.pid.unwrap_or(0))
+                } else {
+                    format!("● 24/7 DAEMON ON (PID {}) ", st.pid.unwrap_or(0))
+                },
+                t.success,
+                if tr.is_ru() {
+                    "Работает даже с закрытым терминалом + уведомления macOS · [D] выкл"
+                } else {
+                    "Runs even with terminal closed + macOS alerts · [D] uninstall"
+                },
+            )
+        } else if st.installed {
+            (
+                if tr.is_ru() {
+                    "◌ 24/7 ФОН УСТАНОВЛЕН ".into()
+                } else {
+                    "◌ 24/7 DAEMON INSTALLED ".into()
+                },
+                t.warning,
+                if tr.is_ru() {
+                    "[D] удалить или перезапустить (`av guard install`)"
+                } else {
+                    "[D] remove or restart (`av guard install`)"
+                },
+            )
+        } else {
+            (
+                if tr.is_ru() {
+                    "○ 24/7 ФОН ВЫКЛ ".into()
+                } else {
+                    "○ 24/7 DAEMON OFF ".into()
+                },
+                t.muted,
+                if tr.is_ru() {
+                    "Нажми [D], чтобы защита работала даже при закрытом терминале (launchd)"
+                } else {
+                    "Press [D] to install 24/7 launchd Guard (works when terminal is closed)"
+                },
+            )
+        }
+    } else {
+        (
+            "○ 24/7 launchd ".into(),
+            t.dim,
+            if tr.is_ru() {
+                "Проверяю статус службы..."
+            } else {
+                "Checking launchd status..."
+            },
+        )
+    };
+    status_text.push(Line::raw(""));
+    status_text.push(Line::from(vec![
+        Span::styled(
+            daemon_badge,
+            Style::default()
+                .fg(daemon_color)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(daemon_hint, Style::default().fg(t.dim)),
+    ]));
 
     frame.render_widget(
         Paragraph::new(status_text)
@@ -1281,6 +1358,15 @@ fn render_settings(frame: &mut Frame, app: &mut App, area: Rect) {
                 "Запускать защиту FSEvents при старте",
             ),
             (
+                "24/7 Фон",
+                match app.daemon_status.as_ref() {
+                    Some(st) if st.running => format!("ВКЛ (PID {})", st.pid.unwrap_or(0)),
+                    Some(st) if st.installed => "УСТАНОВЛЕН".into(),
+                    _ => "ВЫКЛ (Enter — установить)".into(),
+                },
+                "macOS launchd — защита работает и без терминала",
+            ),
+            (
                 "Белый список",
                 format!("{} хэшей", app.config.trusted_hashes.len()),
                 "Enter — открыть и управлять исключениями",
@@ -1348,6 +1434,15 @@ fn render_settings(frame: &mut Frame, app: &mut App, area: Rect) {
                     "OFF".into()
                 },
                 "Start FSEvents Guard automatically",
+            ),
+            (
+                "24/7 Daemon",
+                match app.daemon_status.as_ref() {
+                    Some(st) if st.running => format!("RUNNING (PID {})", st.pid.unwrap_or(0)),
+                    Some(st) if st.installed => "INSTALLED".into(),
+                    _ => "OFF (Enter — install)".into(),
+                },
+                "macOS launchd — protects even with terminal closed",
             ),
             (
                 "Allowlist",

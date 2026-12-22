@@ -20,7 +20,7 @@ class Aintivirus < Formula
   end
 
   service do
-    run [opt_bin/"aintivirus", "watch", "--threats-only"]
+    run [opt_bin/"aintivirus", "watch", "--threats-only", "--notify"]
     keep_alive true
     process_type :background
     log_path var/"log/aintivirus.log"

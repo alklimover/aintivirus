@@ -40,7 +40,7 @@ impl ScanCache {
             let raw = snap.bytes;
             if raw.len() >= 16 && &raw[0..8] == MAGIC && raw[8..16] == fingerprint {
                 let body = &raw[16..];
-                for chunk in body.chunks_exact(RECORD_LEN).take(MAX_ENTRIES) {
+                for chunk in body.as_chunks::<RECORD_LEN>().0.iter().take(MAX_ENTRIES) {
                     let dev = u64::from_le_bytes([
                         chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
                         chunk[7],

@@ -1,7 +1,9 @@
 //! `aintivirus` CLI and interactive TUI entry point (localized RU/EN, ANSI/BiDi sanitized).
 
+use aintivirus::ai_shield::{self, AiSurface};
 use aintivirus::bench;
 use aintivirus::config::{Config, PowerProfile};
+use aintivirus::daemon;
 use aintivirus::engine::{ScanEngine, ScanEvent};
 use aintivirus::i18n::Tr;
 use aintivirus::persistence;
@@ -64,17 +66,34 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Audit macOS LaunchAgents, LaunchDaemons, Crontab, shell hooks & browser native messaging
+    /// Audit macOS LaunchAgents, LaunchDaemons, Crontab, shell hooks, browser hosts & MCP servers
     Audit {
         /// Output results as JSON
         #[arg(long)]
         json: bool,
+    },
+    /// Audit Vibe-Coding & AI surfaces: MCP server configs, agent rules/skills, npm & git hooks
+    #[command(alias = "mcp")]
+    AiAudit {
+        /// Optional project directory to audit (also checks .mcp.json, CLAUDE.md, .cursorrules, package.json, .git/hooks)
+        path: Option<PathBuf>,
+        /// Output results as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage the 24/7 macOS background Guard service (launchd — works even when terminal is closed)
+    Guard {
+        #[command(subcommand)]
+        action: GuardCmd,
     },
     /// Run lightweight FSEvents Guard in the terminal
     Watch {
         /// Only log detected threats (recommended for background services / launchd logs)
         #[arg(long)]
         threats_only: bool,
+        /// Send native macOS Notification Center alerts when threats are detected
+        #[arg(long)]
+        notify: bool,
     },
     /// Download fresh open-source malware hashes & YARA Forge rules over HTTPS
     Update,
@@ -126,6 +145,16 @@ enum AllowlistCmd {
     List,
     /// Remove a trusted SHA-256 hash by prefix or full digest
     Remove { sha256: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum GuardCmd {
+    /// Install & start 24/7 macOS launchd background Guard (survives closing terminal & reboots)
+    Install,
+    /// Stop & remove the 24/7 macOS launchd background Guard
+    Uninstall,
+    /// Check whether 24/7 macOS launchd background Guard is installed and running
+    Status,
 }
 
 fn main() -> ExitCode {
@@ -263,7 +292,171 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         }
-        Some(Command::Watch { threats_only }) => {
+        Some(Command::AiAudit { path, json }) => {
+            let ws = path.or_else(|| std::env::current_dir().ok());
+            let report = ai_shield::audit_ai_shield(ws.as_deref());
+            if json {
+                if let Ok(out) = serde_json::to_string_pretty(&report) {
+                    println!("{out}");
+                }
+            } else {
+                if tr.is_ru() {
+                    println!(
+                        "◆ aintivirus AI Shield — Аудит MCP, AI-агентов и хуков ({} MCP · {} правил/скиллов · {} хуков)",
+                        report.mcp_servers_audited,
+                        report.rules_and_skills_audited,
+                        report.hooks_and_scripts_audited
+                    );
+                } else {
+                    println!(
+                        "◆ aintivirus AI Shield — MCP, Agent Rules & Hooks Audit ({} MCP · {} rules/skills · {} hooks)",
+                        report.mcp_servers_audited,
+                        report.rules_and_skills_audited,
+                        report.hooks_and_scripts_audited
+                    );
+                }
+                for item in &report.items {
+                    // Always print MCP servers and hooks, plus any flagged rule/skill
+                    if item.surface == AiSurface::AgentRuleOrSkill && item.severity.is_none() {
+                        continue;
+                    }
+                    let tag = item
+                        .severity
+                        .map_or_else(|| "OK  ".to_string(), |s| tr.severity(s).to_string());
+                    println!(
+                        "[{tag}] ({}) {} -> {}",
+                        sanitize_display(&item.client),
+                        sanitize_display(&item.name),
+                        sanitize_display(&item.summary)
+                    );
+                    for f in &item.findings {
+                        println!("       ! {}", sanitize_display(f));
+                    }
+                }
+                if tr.is_ru() {
+                    println!(
+                        "Итого проверено AI-объектов: {} (подозрительных: {})",
+                        report.items.len(),
+                        report.flagged_count
+                    );
+                } else {
+                    println!(
+                        "Total AI surfaces audited: {} (flagged: {})",
+                        report.items.len(),
+                        report.flagged_count
+                    );
+                }
+            }
+
+            if report.flagged_count == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Some(Command::Guard { action }) => match action {
+            GuardCmd::Install => match daemon::install() {
+                Ok(st) => {
+                    if tr.is_ru() {
+                        println!("✓ 24/7 фоновая защита macOS (launchd) установлена и запущена");
+                        println!("  Служба:   {}", st.label);
+                        println!(
+                            "  Статус:   {}",
+                            if st.running {
+                                format!("РАБОТАЕТ (PID {})", st.pid.unwrap_or(0))
+                            } else {
+                                "ЗАГРУЖЕНА".into()
+                            }
+                        );
+                        println!("  Plist:    {}", st.plist_path.display());
+                        println!("  Лог:      {}", st.log_path.display());
+                        println!(
+                            "  Работает на E-ядрах даже после закрытия терминала и перезагрузки."
+                        );
+                    } else {
+                        println!("✓ 24/7 macOS background Guard (launchd) installed & running");
+                        println!("  Service:  {}", st.label);
+                        println!(
+                            "  Status:   {}",
+                            if st.running {
+                                format!("RUNNING (PID {})", st.pid.unwrap_or(0))
+                            } else {
+                                "LOADED".into()
+                            }
+                        );
+                        println!("  Plist:    {}", st.plist_path.display());
+                        println!("  Log:      {}", st.log_path.display());
+                        println!(
+                            "  Runs on macOS E-cores even after closing the terminal or rebooting."
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("Guard install failed: {e}");
+                    ExitCode::from(2)
+                }
+            },
+            GuardCmd::Uninstall => match daemon::uninstall() {
+                Ok(_) => {
+                    if tr.is_ru() {
+                        println!("✓ 24/7 фоновая защита macOS (launchd) остановлена и удалена");
+                    } else {
+                        println!("✓ 24/7 macOS background Guard (launchd) stopped & removed");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("Guard uninstall failed: {e}");
+                    ExitCode::from(2)
+                }
+            },
+            GuardCmd::Status => {
+                let st = daemon::status();
+                if tr.is_ru() {
+                    println!("◆ aintivirus 24/7 Guard ({})", st.label);
+                    println!("  Установлен: {}", if st.installed { "Да" } else { "Нет" });
+                    println!(
+                        "  Статус:     {}",
+                        if st.running {
+                            format!("РАБОТАЕТ (PID {})", st.pid.unwrap_or(0))
+                        } else {
+                            "ОСТАНОВЛЕН".into()
+                        }
+                    );
+                    println!("  Plist:      {}", st.plist_path.display());
+                    println!("  Лог:        {}", st.log_path.display());
+                    if !st.installed {
+                        println!(
+                            "  Подсказка:  запусти `av guard install`, чтобы защита работала при закрытом терминале."
+                        );
+                    }
+                } else {
+                    println!("◆ aintivirus 24/7 Guard ({})", st.label);
+                    println!("  Installed:  {}", if st.installed { "Yes" } else { "No" });
+                    println!(
+                        "  State:      {}",
+                        if st.running {
+                            format!("RUNNING (PID {})", st.pid.unwrap_or(0))
+                        } else {
+                            "STOPPED".into()
+                        }
+                    );
+                    println!("  Plist:      {}", st.plist_path.display());
+                    println!("  Log:        {}", st.log_path.display());
+                    if !st.installed {
+                        println!(
+                            "  Tip:        run `av guard install` to keep real-time Guard running after closing terminal."
+                        );
+                    }
+                }
+                ExitCode::SUCCESS
+            }
+        },
+        Some(Command::Watch {
+            threats_only,
+            notify,
+        }) => {
             let engine = match ScanEngine::load() {
                 Ok(e) => Arc::new(e),
                 Err(e) => {
@@ -274,6 +467,9 @@ fn main() -> ExitCode {
             let shared = Arc::new(RwLock::new(config));
             let (tx, rx) = mpsc::channel();
             let _guard = watcher::start_guard(engine, shared, tx);
+            let mut last_notify = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(10))
+                .unwrap_or_else(std::time::Instant::now);
             if tr.is_ru() {
                 println!("aintivirus Guard запущен в Эко-режиме (Ctrl+C для остановки)...");
             } else {
@@ -303,6 +499,16 @@ fn main() -> ExitCode {
                             sanitize_display(&f.rule_name),
                             sanitize_display(&f.path.display().to_string())
                         );
+                        if notify && last_notify.elapsed() >= std::time::Duration::from_secs(3) {
+                            last_notify = std::time::Instant::now();
+                            let title = if tr.is_ru() {
+                                format!("aintivirus · Угроза [{}]", tr.severity(f.severity))
+                            } else {
+                                format!("aintivirus · Threat [{}]", tr.severity(f.severity))
+                            };
+                            let body = format!("{} — {}", f.rule_name, f.path.display());
+                            daemon::notify_macos_threat(&title, &body);
+                        }
                     }
                     WatchEvent::Error(e) => eprintln!("WARN: {}", sanitize_display(&e)),
                     WatchEvent::Stopped => break,
@@ -499,6 +705,7 @@ fn main() -> ExitCode {
             let engine = ScanEngine::load();
             let posture = platform::MacOsPosture::probe();
             let persist = persistence::audit_macos_persistence();
+            let daemon_st = daemon::status();
             let flagged = persist.iter().filter(|i| i.severity.is_some()).count();
             let hash_count = engine.as_ref().map_or(0, ScanEngine::hash_count);
             let score = posture.health_score(flagged, hash_count);
@@ -525,8 +732,18 @@ fn main() -> ExitCode {
                     fmt_opt(posture.filevault_enabled)
                 );
                 println!(
-                    "  Автозапуск:     {} проверено ({flagged} подозрительных)",
+                    "  Автозапуск/MCP: {} проверено ({flagged} подозрительных)",
                     persist.len()
+                );
+                println!(
+                    "  24/7 Guard:     {}",
+                    if daemon_st.running {
+                        format!("РАБОТАЕТ (launchd · PID {})", daemon_st.pid.unwrap_or(0))
+                    } else if daemon_st.installed {
+                        "УСТАНОВЛЕН (остановлен)".into()
+                    } else {
+                        "НЕ УСТАНОВЛЕН (включи: av guard install)".into()
+                    }
                 );
                 println!(
                     "  Профиль CPU:    {} ({} поток(а))",
@@ -562,8 +779,18 @@ fn main() -> ExitCode {
                     fmt_opt(posture.filevault_enabled)
                 );
                 println!(
-                    "  Persistence:    {} startup items audited ({flagged} flagged)",
+                    "  Startup / MCP:  {} audited ({flagged} flagged)",
                     persist.len()
+                );
+                println!(
+                    "  24/7 Guard:     {}",
+                    if daemon_st.running {
+                        format!("RUNNING (launchd · PID {})", daemon_st.pid.unwrap_or(0))
+                    } else if daemon_st.installed {
+                        "INSTALLED (stopped)".into()
+                    } else {
+                        "NOT INSTALLED (enable via: av guard install)".into()
+                    }
                 );
                 println!(
                     "  Power Profile:  {} ({} worker threads)",

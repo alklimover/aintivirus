@@ -7,6 +7,7 @@ pub mod theme;
 pub mod ui;
 
 use crate::config::Config;
+use crate::daemon;
 use crate::engine::{ScanEngine, ScanEvent};
 use crate::i18n::Tr;
 use crate::persistence;
@@ -110,6 +111,7 @@ pub fn run(config: Config, engine: Arc<ScanEngine>, force_wizard: bool) -> io::R
     let mut app = App::new(config, engine, force_wizard);
     spawn_persistence_audit(&mut app);
     spawn_posture_probe(&mut app);
+    spawn_daemon_status_probe(&mut app);
 
     if !app.in_wizard && app.config.auto_start_guard {
         toggle_guard(&mut app);
@@ -354,6 +356,46 @@ fn drain_background(app: &mut App) {
             BgMessage::PostureDone(posture) => {
                 app.posture = Some(posture);
             }
+            BgMessage::DaemonStatusDone(st) => {
+                app.daemon_status = Some(st);
+            }
+            BgMessage::DaemonToggleDone(res) => {
+                app.daemon_busy = false;
+                match res {
+                    Ok(st) => {
+                        let installed = st.installed;
+                        app.daemon_status = Some(st);
+                        let msg = match (tr.is_ru(), installed) {
+                            (true, true) => {
+                                "✓ 24/7 фоновая защита (launchd) установлена — работает без терминала"
+                            }
+                            (true, false) => "24/7 фоновая защита (launchd) остановлена и удалена",
+                            (false, true) => {
+                                "✓ 24/7 background Guard (launchd) active — runs even without terminal"
+                            }
+                            (false, false) => "24/7 background Guard (launchd) removed",
+                        };
+                        app.set_toast(
+                            msg,
+                            if installed {
+                                ToastLevel::Success
+                            } else {
+                                ToastLevel::Info
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        app.set_toast(
+                            if tr.is_ru() {
+                                format!("Ошибка launchd: {e}")
+                            } else {
+                                format!("launchd error: {e}")
+                            },
+                            ToastLevel::Error,
+                        );
+                    }
+                }
+            }
             BgMessage::ReputationDone(sha, res) => {
                 if app.reputation_loading.as_deref() == Some(sha.as_str()) {
                     app.reputation_loading = None;
@@ -474,7 +516,7 @@ pub fn handle_mouse(app: &mut App, mouse: MouseEvent) {
             }
             Tab::Settings => {
                 let item_idx = row_offset / 2;
-                if item_idx < 10 {
+                if item_idx < 11 {
                     app.settings_idx = item_idx;
                 }
             }
@@ -502,7 +544,7 @@ fn move_active_list(app: &mut App, down: bool) {
         }
         Tab::Guard => step(&mut app.guard_idx, app.guard_logs.len()),
         Tab::Quarantine => step(&mut app.quarantine_idx, app.quarantine_records.len()),
-        Tab::Settings => step(&mut app.settings_idx, 10),
+        Tab::Settings => step(&mut app.settings_idx, 11),
     }
 }
 
@@ -859,6 +901,7 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
                     let _ = quarantine_finding(app, &finding);
                 }
             }
+            KeyCode::Char('D') => toggle_background_daemon(app),
             _ => {}
         },
         Tab::Quarantine => match norm_code {
@@ -929,14 +972,18 @@ pub fn handle_key(app: &mut App, key: KeyEvent) {
                     5 => app.config.yara_macos_only = !app.config.yara_macos_only,
                     6 => app.config.auto_start_guard = !app.config.auto_start_guard,
                     7 => {
-                        app.modal = Modal::Allowlist { selected: 0 };
+                        toggle_background_daemon(app);
                         return;
                     }
                     8 => {
-                        spawn_db_update(app);
+                        app.modal = Modal::Allowlist { selected: 0 };
                         return;
                     }
                     9 => {
+                        spawn_db_update(app);
+                        return;
+                    }
+                    10 => {
                         app.in_wizard = true;
                         app.wizard_step = WizardStep::Language;
                         return;
@@ -1067,6 +1114,7 @@ fn execute_palette_action(app: &mut App, action: PaletteAction) {
             spawn_persistence_audit(app);
         }
         PaletteAction::ToggleGuard => toggle_guard(app),
+        PaletteAction::ToggleBackgroundDaemon => toggle_background_daemon(app),
         PaletteAction::UpdateDb => spawn_db_update(app),
         PaletteAction::CyclePowerProfile => cycle_power_profile(app),
         PaletteAction::CycleTheme => cycle_theme(app),
@@ -1264,6 +1312,46 @@ fn spawn_posture_probe(app: &mut App) {
     thread::spawn(move || {
         let posture = MacOsPosture::probe();
         let _ = tx.send(BgMessage::PostureDone(posture));
+    });
+}
+
+fn spawn_daemon_status_probe(app: &mut App) {
+    let tx = app.bg_tx.clone();
+    thread::spawn(move || {
+        let st = daemon::status();
+        let _ = tx.send(BgMessage::DaemonStatusDone(st));
+    });
+}
+
+fn toggle_background_daemon(app: &mut App) {
+    if app.daemon_busy {
+        return;
+    }
+    let currently_installed = app.daemon_status.as_ref().is_some_and(|s| s.installed);
+    app.daemon_busy = true;
+    let tr = Tr(app.config.language);
+    app.set_toast(
+        if tr.is_ru() {
+            if currently_installed {
+                "Останавливаю 24/7 фоновую службу (launchd)..."
+            } else {
+                "Устанавливаю 24/7 фоновую службу macOS (launchd)..."
+            }
+        } else if currently_installed {
+            "Stopping 24/7 macOS background Guard (launchd)..."
+        } else {
+            "Installing 24/7 macOS background Guard (launchd)..."
+        },
+        ToastLevel::Info,
+    );
+    let tx = app.bg_tx.clone();
+    thread::spawn(move || {
+        let res = if currently_installed {
+            daemon::uninstall().map_err(|e| e.to_string())
+        } else {
+            daemon::install().map_err(|e| e.to_string())
+        };
+        let _ = tx.send(BgMessage::DaemonToggleDone(res));
     });
 }
 

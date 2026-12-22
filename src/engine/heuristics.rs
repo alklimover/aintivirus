@@ -605,7 +605,7 @@ mod tests {
         let path = Path::new("/Users/test/Documents/notes.txt");
         let report = analyze(path, b"hello world, meeting at 3pm", 0o644, false);
         assert_eq!(report.score, 0);
-        assert!(report.reasons.is_empty());
+        assert_eq!(report.reasons, Vec::<String>::new());
     }
 
     #[test]

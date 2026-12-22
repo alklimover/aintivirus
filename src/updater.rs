@@ -562,7 +562,10 @@ fn extract_yara_from_zip(zip_bytes: &[u8]) -> Result<String, UpdateError> {
         if file.is_dir() {
             continue;
         }
-        let is_yara = std::path::Path::new(file.name())
+        let Ok(entry_name) = file.name() else {
+            continue;
+        };
+        let is_yara = std::path::Path::new(entry_name.as_ref())
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("yar") || e.eq_ignore_ascii_case("yara"));
         if !is_yara {
